@@ -46,6 +46,9 @@ class Config:
     notification: StageConfig
     raw: dict[str, Any]
     drift_policy: str = DEFAULT_DRIFT_POLICY
+    # Selected Douyin folders for first-login guided sync (folder_ids only;
+    # names/folder_ids are personal data and never live in source code).
+    sync_folders: tuple[str, ...] = ()
 
     def enrichment_stages(self) -> tuple[StageConfig, ...]:
         return tuple(stage for stage in (self.transcription, self.analysis) if stage.enabled)
@@ -132,7 +135,7 @@ def load_config(path: Path) -> Config:
     if isinstance(version, bool) or not isinstance(version, int) or version not in {1, 2}:
         raise ValueError("config schema_version must be 1 or 2")
     assert_safe_value(raw, "config")
-    allowed = {"schema_version", "knowledge_dir", "ledger_path", "drift_policy"}
+    allowed = {"schema_version", "knowledge_dir", "ledger_path", "drift_policy", "sync_folders"}
     if version == 2:
         allowed.update({"mode", "transcription", "analysis", "notification"})
     unknown = set(raw) - allowed
@@ -159,6 +162,12 @@ def load_config(path: Path) -> Config:
     mode = "light" if version == 1 else raw.get("mode", "light")
     if not isinstance(mode, str) or mode not in {"light", "full"}:
         raise ValueError("config mode must be light or full")
+    sync_folders_raw = raw.get("sync_folders", [])
+    if not isinstance(sync_folders_raw, list) or not all(
+        isinstance(fid, str) and fid.strip() for fid in sync_folders_raw
+    ):
+        raise ValueError("config sync_folders must be a list of folder_id strings")
+    sync_folders = tuple(dict.fromkeys(fid.strip() for fid in sync_folders_raw))
     stages = {
         name: _stage_config(raw if version == 2 else {}, name)
         for name in STAGE_PROVIDERS
@@ -174,4 +183,5 @@ def load_config(path: Path) -> Config:
         notification=stages["notification"],
         raw=dict(raw),
         drift_policy=drift_policy,
+        sync_folders=sync_folders,
     )

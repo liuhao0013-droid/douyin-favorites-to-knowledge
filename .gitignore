@@ -7,3 +7,12 @@ config/config.local.json
 build/
 dist/
 *.egg-info/
+# 本地隐私红线：密钥/配置/审核产物/真实导出一律不进版本库
+config.json
+config/config.local.json
+review.json
+approval.json
+*.sqlite3
+*.sqlite3.bak*
+.env
+.env.local

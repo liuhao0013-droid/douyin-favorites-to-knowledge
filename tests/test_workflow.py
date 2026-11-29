@@ -17,11 +17,21 @@ PYTHONPATH = str(ROOT / "src")
 sys.path.insert(0, PYTHONPATH)
 
 from douyin_favorites_knowledge.security import safe_error_message  # noqa: E402
-from douyin_favorites_knowledge.cli import _apply_configured_stages, _retryable_report, main  # noqa: E402
+from douyin_favorites_knowledge.cli import (  # noqa: E402
+    _apply_configured_stages,
+    _retryable_report,
+    _saved_voice_transcript_fields,
+    main,
+)
 from douyin_favorites_knowledge.config import default_config_path, load_config  # noqa: E402
 from douyin_favorites_knowledge.workflow import (  # noqa: E402
     _legacy_content_hash,
+    analyze_pending,
+    apply_summary,
     build_review,
+    find_note_by_aweme_id,
+    note_has_summary,
+    note_transcript,
     normalize_item,
     render_note,
 )
@@ -40,6 +50,19 @@ def cli(config: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 class WorkflowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Sync auto-summarizes promoted notes; keep legacy sync tests offline.
+        cls._summary_patch = patch(
+            "douyin_favorites_knowledge.cli.check_environment",
+            return_value={"ready": False, "missing": ["SILICONFLOW_API_KEY"]},
+        )
+        cls._summary_patch.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._summary_patch.stop()
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
@@ -885,7 +908,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(result["daily_report"], "written")
         report = self.knowledge / "日报" / "2026-07-30-收藏日报.md"
         self.assertIn("今日新增 2 条", report.read_text(encoding="utf-8"))
-        self.assertIn("[[collection-7000000000000000001|", report.read_text(encoding="utf-8"))
+        self.assertIn("[[2026-07-25_Fixture Creator_Synthetic workflow note|", report.read_text(encoding="utf-8"))
 
     def test_daily_keeps_like_reports_separate(self):
         source_items = [{**item, "source": "like"} for item in json.loads(FIXTURE.read_text(encoding="utf-8"))["items"]]
@@ -893,7 +916,7 @@ class WorkflowTests(unittest.TestCase):
             returncode = main(["--config", str(self.config), "daily", "--source", "like", "--date", "2026-07-30"])
         self.assertEqual(returncode, 0)
         self.assertTrue((self.knowledge / "日报" / "2026-07-30-喜欢日报.md").exists())
-        self.assertTrue((self.knowledge / "like-7000000000000000001.md").exists())
+        self.assertTrue((self.knowledge / "2026-07-25_Fixture Creator_Synthetic workflow note.md").exists())
 
     def test_full_mode_runs_configured_stages_in_order(self):
         self.config.write_text(
@@ -973,18 +996,20 @@ class WorkflowTests(unittest.TestCase):
         review = json.loads(self.review.read_text(encoding="utf-8"))
         self.assertEqual(review["items"][0]["transcript"], "本地转录结果")
         self.assertEqual(review["items"][0]["tags"], ["自动分析"])
-        self.assertIn("## 要点", review["items"][0]["note"])
-        self.assertIn("## 研判", review["items"][0]["note"])
-        self.assertIn("[[发布清单]]", review["items"][0]["note"])
+        # Analysis payloads are no longer rendered into notes (2026-11-27 fork decision):
+        # the inbox holds only raw material, and atomization happens in a separate flow.
+        self.assertNotIn("## 要点", review["items"][0]["note"])
+        self.assertNotIn("## 研判", review["items"][0]["note"])
 
-    def test_analysis_rejects_unknown_fields(self):
+    def test_analysis_fields_are_ignored(self):
         payload = json.loads(FIXTURE.read_text(encoding="utf-8"))
         payload["items"][0]["analysis"] = {"unsupported": "value"}
         source = self.root / "invalid-analysis.json"
         source.write_text(json.dumps(payload), encoding="utf-8")
         result = self.scan(source)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("analysis has unknown fields", result.stderr)
+        self.assertEqual(result.returncode, 0)
+        review = json.loads(self.review.read_text(encoding="utf-8"))
+        self.assertNotIn("analysis", review["items"][0])
 
     def test_light_mode_rejects_enabled_optional_stage(self):
         self.config.write_text(
@@ -1181,7 +1206,23 @@ class WorkflowTests(unittest.TestCase):
         self.config.write_text(json.dumps(payload), encoding="utf-8")
 
     def _note_text(self, aweme_id: str, source: str = "import") -> str:
-        return (self.knowledge / f"{source}-{aweme_id}.md").read_text(encoding="utf-8")
+        with sqlite3.connect(self.ledger) as connection:
+            row = connection.execute(
+                "select note_name from promotions where aweme_id = ?",
+                (f"{source}:{aweme_id}",),
+            ).fetchone()
+        name = row[0] if row and row[0] else f"{source}-{aweme_id}.md"
+        return (self.knowledge / name).read_text(encoding="utf-8")
+
+    def _note_exists(self, aweme_id: str, source: str = "import") -> bool:
+        with sqlite3.connect(self.ledger) as connection:
+            row = connection.execute(
+                "select note_name from promotions where aweme_id = ?",
+                (f"{source}:{aweme_id}",),
+            ).fetchone()
+        if not row or not row[0]:
+            return False
+        return (self.knowledge / row[0]).exists()
 
     def _ledger_hash(self, aweme_id: str, source: str = "import") -> str:
         with sqlite3.connect(self.ledger) as connection:
@@ -1253,7 +1294,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self._note_text("7000000000000000001"), note_before)
         self.assertEqual(self._ledger_hash("7000000000000000001"), hash_before)
         self.assertIn('author: "Fixture Creator"', self._note_text("7000000000000000002"))
-        self.assertTrue((self.knowledge / "import-7000000000000000003.md").exists())
+        self.assertTrue(self._note_exists("7000000000000000003"))
         self.assertIn("This note is new and should still be promoted.", self._note_text("7000000000000000003"))
 
     def test_content_drift_still_aborts_without_writing(self):
@@ -1283,7 +1324,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("manual migration required", stderr)
         self.assertIn("7000000000000000001", stderr)
         self.assertIn("7000000000000000002", stderr)
-        self.assertFalse((self.knowledge / "import-7000000000000000003.md").exists())
+        self.assertFalse(self._note_exists("7000000000000000003"))
         for aweme_id, text in notes.items():
             self.assertEqual(self._note_text(aweme_id), text)
             self.assertEqual(self._ledger_hash(aweme_id), hashes[aweme_id])
@@ -1412,7 +1453,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self._note_text("7000000000000000001"), notes["7000000000000000001"])
         self.assertEqual(self._note_text("7000000000000000002"), notes["7000000000000000002"])
         self.assertEqual(self._ledger_hash("7000000000000000001"), legacy)
-        self.assertFalse((self.knowledge / "import-7000000000000000003.md").exists())
+        self.assertFalse(self._note_exists("7000000000000000003"))
 
     def test_dry_run_does_not_auto_update_metadata(self):
         code, _, stderr = self._sync_items(self._fixture_items())
@@ -1437,7 +1478,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(payload["metadata_drift_count"], 1)
         self.assertEqual(self._note_text("7000000000000000001"), before)
         self.assertEqual(self._ledger_hash("7000000000000000001"), digest)
-        self.assertFalse((self.knowledge / "import-7000000000000000003.md").exists())
+        self.assertFalse(self._note_exists("7000000000000000003"))
 
     def test_legacy_hash_nickname_drift_can_update_author_only(self):
         code, _, stderr = self._sync_items(self._fixture_items())
@@ -1486,6 +1527,148 @@ class WorkflowTests(unittest.TestCase):
             safe_error_message(ValueError(reasoning)),
             "sensitive error detail redacted",
         )
+
+
+class AgentSummaryTests(unittest.TestCase):
+    """Display-only ## 摘要 written by an agent; must not affect hash or note body."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.config_path = self.root / "config.json"
+        self.knowledge = self.root / "notes"
+        self.knowledge.mkdir()
+        payload = {
+            "schema_version": 1,
+            "knowledge_dir": "notes",
+            "ledger_path": "ledger.sqlite3",
+        }
+        self.config_path.write_text(json.dumps(payload), encoding="utf-8")
+        self.config = load_config(self.config_path)
+        self.item = normalize_item(
+            {
+                "aweme_id": "7000000000000000099",
+                "title": "测试标题",
+                "author": "作者",
+                "description": "描述",
+                "transcript": "这是口播转录正文。",
+                "transcript_source": "provided",
+                "transcript_status": "success",
+                "tags": [],
+                "observed_at": "2026-11-28T00:00:00+00:00",
+                "source": "import",
+            }
+        )
+        self.note_path = self.knowledge / "note.md"
+        self.note_path.write_text(self.item["note"], encoding="utf-8")
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_pending_lists_note_without_summary_and_includes_transcript(self):
+        pending = analyze_pending(self.config)
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["aweme_id"], self.item["aweme_id"])
+        self.assertFalse(pending[0]["has_summary"])
+        self.assertIn("口播转录正文", pending[0]["transcript"])
+
+    def test_pending_hides_summarized_unless_asked(self):
+        self.note_path.write_text(
+            apply_summary(self.item["note"], "一句话摘要。"), encoding="utf-8"
+        )
+        self.assertEqual(analyze_pending(self.config), [])
+        self.assertEqual(len(analyze_pending(self.config, include_summarized=True)), 1)
+
+    def test_apply_inserts_summary_directly_under_h1(self):
+        updated = apply_summary(self.item["note"], "一句话摘要。")
+        self.assertTrue(note_has_summary(updated))
+        h1 = f"# {self.item['title']}\n"
+        self.assertIn(h1 + "\n## 摘要\n\n一句话摘要。\n", updated)
+        self.assertLess(updated.index("## 摘要"), updated.index("## 原始材料"))
+
+    def test_apply_is_idempotent(self):
+        once = apply_summary(self.item["note"], "摘要正文。")
+        twice = apply_summary(once, "摘要正文。")
+        self.assertEqual(once, twice)
+
+    def test_apply_replaces_existing_summary(self):
+        once = apply_summary(self.item["note"], "旧摘要。")
+        twice = apply_summary(once, "新摘要。")
+        self.assertIn("新摘要。", twice)
+        self.assertNotIn("旧摘要。", twice)
+        self.assertEqual(twice.count("## 摘要"), 1)
+
+    def test_apply_leaves_frontmatter_and_transcript_byte_identical(self):
+        once = apply_summary(self.item["note"], "摘要正文。")
+        original_fm = self.item["note"].split("---", 2)[1]
+        updated_fm = once.split("---", 2)[1]
+        self.assertEqual(original_fm, updated_fm)
+        self.assertEqual(note_transcript(once), note_transcript(self.item["note"]))
+        self.assertEqual(note_transcript(once), "这是口播转录正文。")
+
+    def test_apply_does_not_change_content_hash(self):
+        # The note body is display-only; item hash comes from normalized fields.
+        once = apply_summary(self.item["note"], "摘要正文。")
+        restored = normalize_item(
+            {
+                "aweme_id": self.item["aweme_id"],
+                "title": self.item["title"],
+                "author": self.item["author"],
+                "description": self.item["description"],
+                "transcript": note_transcript(once),
+                "transcript_source": self.item["transcript_source"],
+                "transcript_status": self.item["transcript_status"],
+                "tags": self.item["tags"],
+                "observed_at": self.item["observed_at"],
+                "source": self.item["source"],
+            }
+        )
+        self.assertEqual(restored["content_sha256"], self.item["content_sha256"])
+
+    def test_apply_rejects_empty_and_unsafe_summary(self):
+        with self.assertRaises(ValueError):
+            apply_summary(self.item["note"], "   ")
+        with self.assertRaises(ValueError):
+            apply_summary(self.item["note"], "<think>secret</think>")
+
+    def test_find_note_by_aweme_id(self):
+        self.assertEqual(
+            find_note_by_aweme_id(self.config, self.item["aweme_id"]), self.note_path
+        )
+        self.assertIsNone(find_note_by_aweme_id(self.config, "000000000000000000"))
+
+    def test_cli_apply_writes_summary_and_sync_stays_no_changes(self):
+        result = cli(
+            self.config_path,
+            "analyze-apply",
+            "--aweme-id",
+            self.item["aweme_id"],
+            "--summary",
+            "由 agent 写的摘要。",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["status"], "written")
+        self.assertTrue(note_has_summary(self.note_path.read_text(encoding="utf-8")))
+
+        # A second apply reports unchanged (idempotent at CLI level).
+        again = cli(
+            self.config_path,
+            "analyze-apply",
+            "--aweme-id",
+            self.item["aweme_id"],
+            "--summary",
+            "由 agent 写的摘要。",
+        )
+        self.assertEqual(json.loads(again.stdout)["status"], "unchanged")
+
+        # B-plan backfill reads the transcript straight out of the note body.
+        # A display-only summary above ## 原始材料 must not disturb that parse.
+        with_summary = self.note_path.read_text(encoding="utf-8")
+        fields = _saved_voice_transcript_fields(with_summary, self.item["description"])
+        self.assertIsNotNone(fields)
+        self.assertEqual(fields["transcript"], self.item["transcript"])
+        self.assertEqual(fields["transcript_status"], self.item["transcript_status"])
 
 
 if __name__ == "__main__":

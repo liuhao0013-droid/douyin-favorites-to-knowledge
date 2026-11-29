@@ -13,7 +13,7 @@ from typing import Any
 from .adapters import load_adapter
 from .bailian import check_environment as check_bailian_environment
 from .bailian import transcribe as transcribe_with_bailian
-from .browser_collector import browser_status, collect_browser_favorites, login_browser, logout_browser
+from .browser_collector import browser_status, collect_browser_favorites, list_douyin_folders, login_browser, logout_browser
 from .config import Config, StageConfig, default_config_path, load_config
 from .local_whisper import check_environment as check_local_whisper_environment
 from .knowledge_setup import initialize_obsidian, write_feishu_fields_template
@@ -22,17 +22,24 @@ from .provider_discovery import discover as discover_providers
 from .siliconflow import check_environment as check_siliconflow_environment
 from .siliconflow import transcribe as transcribe_with_siliconflow
 from .security import safe_error_message
+from .summary_provider import DEFAULT_ENDPOINT, DEFAULT_MAX_CHARS, DEFAULT_MODEL, check_environment, generate_summary
 from .siliconflow_vision import read_screen
 from .vision_policy import vision_enabled
 from .workflow import (
+    _frontmatter_string,
+    analyze_pending,
+    apply_summary,
     atomic_write_json,
     atomic_write_text,
     build_approval,
     build_review,
+    find_note_by_aweme_id,
     load_ledger,
+    note_transcript,
     promote,
     read_input,
     read_review,
+    resolve_note_path,
 )
 
 DEFAULT_MAX_DAILY_AUDIO_SECONDS = 3600
@@ -72,6 +79,15 @@ def parser() -> argparse.ArgumentParser:
     logout = commands.add_parser("logout", help="清除本地保存的抖音浏览器会话")
     logout.add_argument("--browser-channel", help="Playwright 浏览器通道，如 chrome 或 msedge")
 
+    list_folders_cmd = commands.add_parser("list-folders", help="列出当前账号的抖音收藏夹、视频数与 folder_id")
+    list_folders_cmd.add_argument("--headed", action="store_true", help="列出时保持浏览器可见")
+    list_folders_cmd.add_argument("--browser-channel", help="Playwright 浏览器通道，如 chrome 或 msedge")
+
+    setup_folders = commands.add_parser("setup-folders", help="首次登录后选择要同步的收藏夹，写入本机配置")
+    setup_folders.add_argument("--select", help="要同步的 folder_id，逗号分隔；不传则交互式选择")
+    setup_folders.add_argument("--headed", action="store_true", help="列出时保持浏览器可见")
+    setup_folders.add_argument("--browser-channel", help="Playwright 浏览器通道，如 chrome 或 msedge")
+
     commands.add_parser("check-config", help="检查配置并显示已启用模式，不输出敏感信息")
 
     obsidian = commands.add_parser("configure-obsidian", help="初始化 Obsidian 默认模板并切换知识库目录")
@@ -108,6 +124,7 @@ def parser() -> argparse.ArgumentParser:
     scan.add_argument("--browser-channel", help="Playwright 浏览器通道，如 chrome 或 msedge")
     scan.add_argument("--dry-run", action="store_true", help="只校验和汇总，不写入文件")
     scan.add_argument("--source", choices=("collection", "like"), default="collection", help="内置浏览器采集的来源")
+    scan.add_argument("--folder-id", help="只采集指定抖音收藏夹；先用 list-folders 查看 folder_id")
 
     review = commands.add_parser("review", help="校验待审核清单，并按明确选择生成批准文件")
     review.add_argument("--review", type=Path, required=True)
@@ -122,6 +139,47 @@ def parser() -> argparse.ArgumentParser:
     promote_cmd.add_argument("--approval", type=Path, required=True)
     promote_cmd.add_argument("--notifier", help="提交后可选通知 adapter，格式为 module:function")
     promote_cmd.add_argument("--dry-run", action="store_true", help="只校验事务，不写入知识库")
+
+    analyze_pending = commands.add_parser(
+        "analyze-pending",
+        help="列出待 agent 分析的笔记（含转录），无需任何 API key",
+    )
+    analyze_pending.add_argument(
+        "--include-summarized", action="store_true", help="连已带摘要的笔记一起列出"
+    )
+
+    analyze_apply = commands.add_parser(
+        "analyze-apply",
+        help="把 agent 生成的摘要幂等写入笔记 H1 下方，不碰 frontmatter 与防重账本",
+    )
+    analyze_target = analyze_apply.add_mutually_exclusive_group(required=True)
+    analyze_target.add_argument("--aweme-id", help="按 aweme_id 定位笔记")
+    analyze_target.add_argument("--note", type=Path, help="按笔记文件路径直接定位")
+    analyze_summary = analyze_apply.add_mutually_exclusive_group(required=True)
+    analyze_summary.add_argument("--summary", help="摘要正文（Markdown 纯文本）")
+    analyze_summary.add_argument("--summary-file", type=Path, help="从文件读取摘要正文")
+    analyze_apply.add_argument("--dry-run", action="store_true", help="只预览写入结果，不落盘")
+
+    analyze_auto = commands.add_parser(
+        "analyze-auto",
+        help="用 OpenAI 兼容接口自动生成摘要并写入（默认硅基流动；需环境变量 API key）",
+    )
+    analyze_auto.add_argument(
+        "--aweme-id", help="只处理指定条目；不填则处理全部待摘要笔记"
+    )
+    analyze_auto.add_argument(
+        "--model", default=DEFAULT_MODEL, help=f"聊天模型名（默认 {DEFAULT_MODEL}）"
+    )
+    analyze_auto.add_argument(
+        "--endpoint", default=DEFAULT_ENDPOINT, help="OpenAI 兼容 chat/completions 地址"
+    )
+    analyze_auto.add_argument(
+        "--max-chars", type=int, default=DEFAULT_MAX_CHARS, help="送模型的转录最大字符数"
+    )
+    analyze_auto.add_argument(
+        "--force", action="store_true", help="连已有摘要的笔记也重新生成"
+    )
+    analyze_auto.add_argument("--dry-run", action="store_true", help="只生成预览，不写笔记")
     return root
 
 
@@ -132,6 +190,11 @@ def _add_sync_arguments(command: argparse.ArgumentParser) -> None:
     command.add_argument("--browser-channel", help="Playwright 浏览器通道，如 chrome 或 msedge")
     command.add_argument("--dry-run", action="store_true", help="只显示新增候选，不写入知识库")
     command.add_argument("--source", choices=("collection", "like"), default="collection", help="默认收藏；喜欢需明确选择")
+    command.add_argument("--folder-id", help="只同步指定抖音收藏夹的 folder_id；用 list-folders 查看")
+    command.add_argument(
+        "--no-summary", action="store_true",
+        help="入库后跳过自动生成摘要（默认生成；需 SILICONFLOW_API_KEY）",
+    )
 
 
 def _print(payload: dict) -> None:
@@ -372,6 +435,49 @@ def _save_config(path: Path, raw: dict) -> Config:
     return load_config(path)
 
 
+def _setup_folders(args: argparse.Namespace) -> int:
+    """First-login guided flow: list folders with video counts, let the user choose."""
+    config_path = (args.config or default_config_path()).expanduser().resolve()
+    if not config_path.exists():
+        raise ValueError("尚未完成配置，请先运行 douyin-favorites-knowledge setup")
+    folders = list_douyin_folders(headed=args.headed, channel=args.browser_channel)
+    if not folders:
+        raise ValueError("没有找到任何收藏夹；确认已登录抖音并有收藏夹")
+    by_id = {f["folder_id"]: f for f in folders}
+
+    if args.select:
+        chosen = [fid.strip() for fid in args.select.split(",") if fid.strip()]
+        invalid = [fid for fid in chosen if fid not in by_id]
+        if invalid:
+            raise ValueError(f"unknown folder_id: {invalid}")
+    else:
+        _print({"status": "folders", "folders": folders})
+        print("输入要同步的收藏夹序号，逗号分隔（如 1,3）；输入 all 全选：", file=sys.stderr)
+        answer = input().strip()
+        if answer.lower() == "all":
+            chosen = [f["folder_id"] for f in folders]
+        else:
+            try:
+                indexes = [int(x.strip()) for x in answer.split(",") if x.strip()]
+                chosen = [folders[i - 1]["folder_id"] for i in indexes if 1 <= i <= len(folders)]
+            except ValueError as exc:
+                raise ValueError("无效的选择，请输入序号或 all") from exc
+    if not chosen:
+        raise ValueError("没有选择任何收藏夹")
+
+    config = load_config(config_path)
+    raw = dict(config.raw)
+    raw["sync_folders"] = list(dict.fromkeys(chosen))
+    _save_config(config_path, raw)
+    selected = [
+        {"folder_id": fid, "name": by_id[fid]["name"], "video_count": by_id[fid]["video_count"]}
+        for fid in chosen
+        if fid in by_id
+    ]
+    _print({"status": "ok", "selected_count": len(selected), "folders": selected})
+    return 0
+
+
 def _configure_obsidian(args: argparse.Namespace) -> int:
     config_path = (args.config or default_config_path()).expanduser().resolve()
     config = load_config(config_path)
@@ -556,6 +662,70 @@ def _saved_screen_fields(note: str, description: str) -> dict[str, str] | None:
     }
 
 
+def _saved_voice_transcript_fields(note: str, description: str) -> dict[str, str] | None:
+    """Recover a promoted voice transcript so the next sync hashes the same.
+
+    Counterpart of ``_saved_screen_fields`` for voice notes. ASR is not
+    deterministic: transcribing the same audio twice yields slightly different
+    text, which changes the content hash and reports a false drift on every
+    sync. Reuse the transcript already stored in the note for ledger items.
+    A changed description is not restored, so real content changes stay visible.
+    """
+    status_match = re.search(r'^transcript_status: ("(?:\\.|[^"])*")$', note, re.M)
+    if not status_match:
+        return None
+    status = str(json.loads(status_match.group(1)))
+    if status != "success":
+        return None
+    marker = "### 原始描述\n\n"
+    if marker in note:
+        rest = note.split(marker, 1)[1]
+        saved_description = re.split(r"\n\n(?=### |## )", rest, maxsplit=1)[0]
+        if not _same_text(saved_description, description):
+            return None
+    section = "### 转录\n\n"
+    if section not in note:
+        return None
+    transcript = note.split(section, 1)[1].split("\n## ", 1)[0].strip()
+    if not transcript:
+        return None
+    source_match = re.search(r'^transcript_source: ("(?:\\.|[^"])*")$', note, re.M)
+    source = str(json.loads(source_match.group(1))) if source_match else ""
+    return {
+        "transcript": transcript,
+        "transcript_source": source,
+        "transcript_status": status,
+    }
+
+
+def _apply_stages_skipping_promoted(raw_items: list[dict], config: Config) -> list[dict]:
+    """Transcribe only new items; reuse stored transcripts for promoted ones.
+
+    Only the transcript fields are restored. Title, description, author and
+    tags are left as collected, so genuine content changes are still detected
+    by ``build_review``. Items without a note fall back to normal transcription.
+    """
+    known = load_ledger(config)
+    fresh: list[dict] = []
+    reused: list[dict] = []
+    for item in raw_items:
+        source = str(item.get("source") or "collection")
+        aweme_id = str(item.get("aweme_id") or "")
+        if f"{source}:{aweme_id}" not in known:
+            fresh.append(item)
+            continue
+        note_path = resolve_note_path(config, item)
+        try:
+            note = note_path.read_text(encoding="utf-8")
+        except OSError:
+            reused.append(dict(item))
+            continue
+        fields = _saved_voice_transcript_fields(note, str(item.get("description") or ""))
+        reused.append({**item, **fields} if fields else dict(item))
+    fresh = _apply_configured_stages(fresh, config)
+    return reused + fresh
+
+
 def _restore_saved_screen_text(raw_items: list[dict], config: Config) -> list[dict]:
     """Fill saved screen text even if vision is later turned off.
 
@@ -569,7 +739,7 @@ def _restore_saved_screen_text(raw_items: list[dict], config: Config) -> list[di
         if aweme_id not in known:
             restored.append(item)
             continue
-        path = config.knowledge_dir / f"{item.get('source') or 'collection'}-{aweme_id}.md"
+        path = resolve_note_path(config, item)
         try:
             note = path.read_text(encoding="utf-8")
         except OSError:
@@ -689,7 +859,7 @@ def _write_daily_report(config: Config, source: str, report_date: date, items: l
     if items:
         lines.extend(["## 新增笔记", ""])
         for item in items:
-            note_name = f"{item['source']}-{item['aweme_id']}"
+            note_name = resolve_note_path(config, item).stem
             author = f" - {item['author']}" if item["author"] else ""
             lines.append(f"- [[{note_name}|{item['title']}]]{author} ([原链接]({item['source_url']}))")
     else:
@@ -737,18 +907,69 @@ def _drift_report(manifest: dict) -> dict:
     return report
 
 
+def _selected_folder_ids(args: argparse.Namespace, config: Config) -> list[str]:
+    """CLI --folder-id wins; otherwise use folders chosen in setup-folders."""
+    explicit = getattr(args, "folder_id", None)
+    if explicit:
+        return [explicit]
+    return list(config.sync_folders)
+
+
+def _summarize_promoted(config: Config, ids: list[str]) -> dict[str, Any]:
+    """Generate display-only summaries for notes just promoted in this run.
+
+    Runs after promote, so review/hash/ledger are never touched. Failures stay
+    per-note: a broken API must not roll back an already committed sync.
+    """
+    stats: dict[str, Any] = {"summary_attempted": len(ids), "summary_written": 0, "summary_errors": 0}
+    if not ids:
+        return stats
+    env = check_environment()
+    if not env["ready"]:
+        stats["summary_errors"] = len(ids)
+        stats["summary_skip_reason"] = "missing " + ", ".join(env["missing"])
+        return stats
+    for aweme_id in ids:
+        note_path = find_note_by_aweme_id(config, aweme_id)
+        if note_path is None:
+            stats["summary_errors"] += 1
+            continue
+        try:
+            original = note_path.read_text(encoding="utf-8")
+            transcript = note_transcript(original)
+            if not transcript:
+                raise ValueError("promoted note has no transcript")
+            generated = generate_summary(
+                _frontmatter_string(note_path, "title") or "", transcript
+            )
+            updated = apply_summary(original, generated["summary"])
+            if updated != original:
+                atomic_write_text(note_path, updated)
+            stats["summary_written"] += 1
+        except (ValueError, RuntimeError, OSError) as exc:
+            stats["summary_errors"] += 1
+            stats.setdefault("summary_error_details", []).append(
+                {"aweme_id": aweme_id, "error": safe_error_message(exc)}
+            )
+    return stats
+
+
 def _sync_collected(args: argparse.Namespace, config: Config, report_date: date | None = None) -> int:
-    raw_items = collect_browser_favorites(
-        max_items=args.max_items,
-        interactive_login=not args.no_login_prompt,
-        headed=args.headed,
-        channel=args.browser_channel,
-        source=args.source,
-    )
+    collect_kwargs = {
+        "max_items": args.max_items,
+        "interactive_login": not args.no_login_prompt,
+        "headed": args.headed,
+        "channel": args.browser_channel,
+        "source": args.source,
+    }
+    folder_ids = _selected_folder_ids(args, config)
+    if folder_ids:
+        collect_kwargs["folder_ids"] = folder_ids
+    raw_items = collect_browser_favorites(**collect_kwargs)
     mismatched = [item for item in raw_items if item.get("source") and item["source"] != args.source]
     if mismatched:
         raise ValueError(f"collector returned items outside requested source: {args.source}")
-    raw_items = _apply_configured_stages(list(raw_items), config)
+    raw_items = _apply_stages_skipping_promoted(list(raw_items), config)
     raw_items = _apply_screen_read(raw_items, config)
     raw_items = _restore_saved_screen_text(raw_items, config)
     report = _retryable_report(raw_items)
@@ -815,11 +1036,14 @@ def _sync_collected(args: argparse.Namespace, config: Config, report_date: date 
     atomic_write_json(approval_path, approval)
     result = promote(config, review_path, approval_path)
     result["status"] = "committed"
+    if not args.no_summary:
+        result.update(_summarize_promoted(config, result["ids"]))
     _notify_if_configured(config, result)
     summary = {
         "status": result["status"],
         "promoted_count": result["promoted_count"],
         "skipped_count": result["skipped_count"],
+        **{key: value for key, value in result.items() if key.startswith("summary_")},
         **drift_report,
     }
     if retryable_count:
@@ -840,6 +1064,105 @@ def _sync_collected(args: argparse.Namespace, config: Config, report_date: date 
         )
         summary["daily_report"] = "written"
     _print(summary)
+    return 0
+
+
+def _analyze_pending(args: argparse.Namespace, config: Config) -> int:
+    notes = analyze_pending(config, include_summarized=args.include_summarized)
+    _print(
+        {
+            "status": "ok",
+            "count": len(notes),
+            "pending_count": sum(1 for note in notes if not note["has_summary"]),
+            "notes": notes,
+        }
+    )
+    return 0
+
+
+def _analyze_apply(args: argparse.Namespace, config: Config) -> int:
+    if args.note:
+        note_path = args.note
+    else:
+        note_path = find_note_by_aweme_id(config, args.aweme_id)
+        if note_path is None:
+            raise ValueError(f"no promoted note found for aweme_id {args.aweme_id}")
+    if args.summary_file:
+        summary = args.summary_file.read_text(encoding="utf-8")
+    else:
+        summary = args.summary
+
+    original = note_path.read_text(encoding="utf-8")
+    updated = apply_summary(original, summary)
+    changed = updated != original
+    result = {
+        "status": "dry_run" if args.dry_run else ("written" if changed else "unchanged"),
+        "note_path": str(note_path),
+        "aweme_id": _frontmatter_string(note_path, "aweme_id"),
+        "summary_preview": summary.strip()[:120],
+        "changed": changed,
+    }
+    if changed and not args.dry_run:
+        atomic_write_text(note_path, updated)
+    _print(result)
+    return 0
+
+
+def _analyze_auto(args: argparse.Namespace, config: Config) -> int:
+    env = check_environment()
+    if not env["ready"]:
+        raise ValueError("summary API 未就绪，缺少环境变量：" + ", ".join(env["missing"]))
+
+    notes = analyze_pending(config, include_summarized=args.force)
+    if args.aweme_id:
+        notes = [note for note in notes if note["aweme_id"] == args.aweme_id]
+        if not notes:
+            raise ValueError(f"no promoted note found for aweme_id {args.aweme_id}")
+
+    results: list[dict[str, Any]] = []
+    for note in notes:
+        result: dict[str, Any] = {
+            "aweme_id": note["aweme_id"],
+            "title": note["title"],
+            "note_path": note["note_path"],
+        }
+        try:
+            generated = generate_summary(
+                note["title"],
+                note["transcript"],
+                model=args.model,
+                endpoint=args.endpoint,
+                max_chars=args.max_chars,
+            )
+            summary = generated["summary"]
+            original = Path(note["note_path"]).read_text(encoding="utf-8")
+            updated = apply_summary(original, summary)
+            changed = updated != original
+            if changed and not args.dry_run:
+                atomic_write_text(Path(note["note_path"]), updated)
+            result.update(
+                {
+                    "status": "dry_run" if args.dry_run else ("written" if changed else "unchanged"),
+                    "changed": changed,
+                    "summary": summary,
+                    "model": generated["model"],
+                    "chars_used": generated["chars_used"],
+                    "truncated": generated["truncated"],
+                }
+            )
+        except (ValueError, RuntimeError) as exc:
+            result.update({"status": "error", "error": safe_error_message(exc)})
+        results.append(result)
+
+    _print(
+        {
+            "status": "ok",
+            "processed": len(results),
+            "written": sum(1 for item in results if item.get("status") == "written"),
+            "errors": sum(1 for item in results if item.get("status") == "error"),
+            "results": results,
+        }
+    )
     return 0
 
 
@@ -868,14 +1191,27 @@ def main(argv: list[str] | None = None) -> int:
             _print(logout_browser(channel=args.browser_channel))
             return 0
 
+        if args.command == "list-folders":
+            folders = list_douyin_folders(headed=args.headed, channel=args.browser_channel)
+            _print({"status": "ok", "count": len(folders), "folders": folders})
+            return 0
+
         config_path = (args.config or default_config_path()).expanduser().resolve()
         if not config_path.exists():
             raise ValueError("尚未完成配置，请先运行 douyin-favorites-knowledge setup")
+        if args.command == "setup-folders":
+            return _setup_folders(args)
         config = load_config(config_path)
         if args.command == "check-config":
             summary = _config_summary(config)
             _print(summary)
             return 0 if summary["status"] in {"valid", "ready"} else 1
+        if args.command == "analyze-pending":
+            return _analyze_pending(args, config)
+        if args.command == "analyze-apply":
+            return _analyze_apply(args, config)
+        if args.command == "analyze-auto":
+            return _analyze_auto(args, config)
         if args.command == "sync":
             return _sync(args, config)
         if args.command == "daily":
@@ -889,15 +1225,19 @@ def main(argv: list[str] | None = None) -> int:
                 raw_items = list(collector(dict(config.raw)))
                 default_source_label = "external_adapter"
             else:
-                raw_items = collect_browser_favorites(
-                    max_items=args.max_items,
-                    interactive_login=not args.no_login_prompt,
-                    headed=args.headed,
-                    channel=args.browser_channel,
-                    source=args.source,
-                )
+                collect_kwargs = {
+                    "max_items": args.max_items,
+                    "interactive_login": not args.no_login_prompt,
+                    "headed": args.headed,
+                    "channel": args.browser_channel,
+                    "source": args.source,
+                }
+                scan_folder_ids = _selected_folder_ids(args, config)
+                if scan_folder_ids:
+                    collect_kwargs["folder_ids"] = scan_folder_ids
+                raw_items = collect_browser_favorites(**collect_kwargs)
                 default_source_label = f"authorized_browser:{args.source}"
-            raw_items = _apply_configured_stages(list(raw_items), config)
+            raw_items = _apply_stages_skipping_promoted(list(raw_items), config)
             raw_items = _apply_screen_read(raw_items, config)
             raw_items = _restore_saved_screen_text(raw_items, config)
             if args.enricher:

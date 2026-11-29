@@ -24,17 +24,9 @@ from .security import assert_safe_value
 SCHEMA_VERSION = 1
 AWEME_ID = re.compile(r"^[0-9]{6,30}$")
 SOURCES = frozenset({"collection", "like", "import"})
-ANALYSIS_FIELDS = (
-    "content_summary",
-    "value_judgment",
-    "deep_analysis",
-    "extensions",
-    "action_items",
-    "related_knowledge",
-)
 # Non-identity metadata. Nickname changes must not abort sync or overwrite the note body.
 # Identity is the ledger key (source + aweme_id). Title, description, transcript, tags,
-# analysis, and transcript status stay content-critical.
+# tags and transcript status stay content-critical.
 METADATA_FIELDS = ("author",)
 METADATA_DRIFT_HINT = (
     "作者昵称等元数据有变化，本次没有改写笔记。"
@@ -54,28 +46,6 @@ def _text(raw: dict[str, Any], key: str) -> str:
     if not isinstance(value, str):
         raise ValueError(f"item {key} must be a string")
     return value.replace("\r\n", "\n").replace("\r", "\n").strip()
-
-
-def _analysis(raw: dict[str, Any]) -> dict[str, str]:
-    value = raw.get("analysis")
-    if value is None:
-        return {}
-    if not isinstance(value, dict):
-        raise ValueError("item analysis must be an object")
-    unknown = set(value) - set(ANALYSIS_FIELDS)
-    if unknown:
-        raise ValueError(f"item analysis has unknown fields: {sorted(unknown)}")
-    result: dict[str, str] = {}
-    for key in ANALYSIS_FIELDS:
-        if key not in value:
-            continue
-        field_value = value[key]
-        if not isinstance(field_value, str):
-            raise ValueError(f"item analysis {key} must be a string")
-        text = field_value.replace("\r\n", "\n").replace("\r", "\n").strip()
-        if text:
-            result[key] = text
-    return result
 
 
 def _content_hash_payload(item: dict[str, Any], *, observed_at: str | None) -> dict[str, Any]:
@@ -98,8 +68,122 @@ def _legacy_content_hash(item: dict[str, Any], observed_at: str) -> str:
     return sha256_bytes(canonical_json(_content_hash_payload(item, observed_at=observed_at)))
 
 
+_FILENAME_BAD_CHARS = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+_FILENAME_SPACES = re.compile(r"\s+")
+
+
+def _clean_filename_part(value: str, limit: int) -> str:
+    text = str(value or "").replace("\r\n", "\n").replace("\r", "\n")
+    text = text.split("\n")[0]
+    text = _FILENAME_BAD_CHARS.sub(" ", text)
+    text = _FILENAME_SPACES.sub(" ", text).strip().strip(". ")
+    if len(text) > limit:
+        text = text[:limit].rstrip()
+    return text
+
+
+def note_filename(item: dict[str, Any]) -> str:
+    """Human-readable note stem: YYYY-MM-DD[_author]_title. No aweme_id.
+
+    The ledger stores the allocated name, so later title changes never rename a
+    promoted note. ``resolve_note_path`` handles the mapping back to the file.
+    """
+    observed = str(item.get("observed_at") or "")
+    date_part = observed[:10] if re.match(r"^\d{4}-\d{2}-\d{2}", observed) else "0000-00-00"
+    author = _clean_filename_part(item.get("author") or "", 20)
+    title = _clean_filename_part(item.get("title") or "", 60) or "Douyin favorite"
+    parts = [date_part]
+    if author:
+        parts.append(author)
+    parts.append(title)
+    return "_".join(parts)
+
+
+def load_ledger_notes(config: Config) -> dict[str, str]:
+    """Return ``source:aweme_id -> note_name`` from the promotions ledger."""
+    if not config.ledger_path.exists():
+        return {}
+    with sqlite3.connect(config.ledger_path) as connection:
+        exists = connection.execute(
+            "select 1 from sqlite_master where type='table' and name='promotions'"
+        ).fetchone()
+        if not exists:
+            return {}
+        return dict(connection.execute("select aweme_id, note_name from promotions"))
+
+
+def scan_note_index(config: Config) -> dict[str, Path]:
+    """Fallback index built from note frontmatter when the ledger is unavailable."""
+    index: dict[str, Path] = {}
+    if not config.knowledge_dir.exists():
+        return index
+    for path in sorted(config.knowledge_dir.glob("*.md")):
+        aweme_id = _frontmatter_string(path, "aweme_id")
+        source = _frontmatter_string(path, "source")
+        if aweme_id and source:
+            index[f"{source}:{aweme_id}"] = path
+    return index
+
+
+def resolve_note_path(
+    config: Config,
+    item: dict[str, Any],
+    ledger_notes: dict[str, str] | None = None,
+    note_index: dict[str, Path] | None = None,
+) -> Path:
+    """Resolve a note path by ledger name, then frontmatter scan, then legacy name."""
+    source = item.get("source") or "collection"
+    key = f"{source}:{item['aweme_id']}"
+    notes = ledger_notes if ledger_notes is not None else load_ledger_notes(config)
+    name = notes.get(key)
+    if name:
+        return config.knowledge_dir / name
+    index = note_index if note_index is not None else scan_note_index(config)
+    path = index.get(key)
+    if path is not None:
+        return path
+    return config.knowledge_dir / (note_filename(item) + ".md")
+
+
 def _note_path(config: Config, item: dict[str, Any]) -> Path:
-    return config.knowledge_dir / f"{item['source']}-{item['aweme_id']}.md"
+    return resolve_note_path(config, item)
+
+
+def allocate_note_names(
+    config: Config,
+    items: Iterable[dict[str, Any]],
+    ledger_notes: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Map aweme_id -> note file name for items about to be promoted.
+
+    Uses the ledger name when present (idempotent), otherwise the readable
+    name, appending -2, -3 ... on collision with an existing or allocated name.
+    """
+    notes = ledger_notes if ledger_notes is not None else load_ledger_notes(config)
+    used = set(notes.values())
+    if config.knowledge_dir.exists():
+        used.update(path.name for path in config.knowledge_dir.glob("*.md"))
+    allocated: dict[str, str] = {}
+    for item in items:
+        key = f"{item.get('source') or 'collection'}:{item['aweme_id']}"
+        preferred = notes.get(key) or (note_filename(item) + ".md")
+        path = config.knowledge_dir / preferred
+        if preferred in used:
+            same = (
+                _frontmatter_string(path, "aweme_id") == item["aweme_id"]
+                and _frontmatter_string(path, "source") == (item.get("source") or "collection")
+            )
+            if not same:
+                stem = preferred[:-3]
+                index = 2
+                candidate = f"{stem}-{index}.md"
+                while candidate in used:
+                    index += 1
+                    candidate = f"{stem}-{index}.md"
+                preferred = candidate
+        used.add(preferred)
+        allocated[item["aweme_id"]] = preferred
+    return allocated
 
 
 def _frontmatter_string(path: Path, key: str) -> str | None:
@@ -283,9 +367,6 @@ def normalize_item(raw: dict[str, Any]) -> dict[str, Any]:
         "source_url": f"https://www.douyin.com/video/{aweme_id}",
         "source": source,
     }
-    analysis = _analysis(raw)
-    if analysis:
-        item["analysis"] = analysis
     item["content_sha256"] = _content_hash(item)
     item["note"] = render_note(item)
     return item
@@ -313,10 +394,6 @@ def render_note(item: dict[str, Any]) -> str:
         f"# {item['title']}",
         "",
     ])
-    analysis = item.get("analysis", {})
-    if analysis.get("content_summary"):
-        lines.extend(["## 要点", "", analysis["content_summary"], ""])
-
     if item["description"] or item["transcript"] or item["transcript_status"] != "not_requested":
         lines.extend(["## 原始材料", ""])
         if item["description"]:
@@ -342,22 +419,113 @@ def render_note(item: dict[str, Any]) -> str:
         elif item["transcript_status"] != "not_requested":
             lines.extend(["### 转录", "", "未获得语音转录；上方原始描述不是逐字稿。", ""])
 
-    analysis_sections = (
-        ("value_judgment", "价值判断"),
-        ("deep_analysis", "深度分析"),
-        ("extensions", "延展补充"),
-        ("action_items", "行动启示"),
-        ("related_knowledge", "关联知识"),
-    )
-    if any(analysis.get(key) for key, _ in analysis_sections):
-        lines.extend(["## 研判", ""])
-    for key, heading in analysis_sections:
-        if analysis.get(key):
-            lines.extend([f"### {heading}", "", analysis[key], ""])
     lines.extend(["## Source", "", item["source_url"], ""])
     note = "\n".join(lines)
     assert_safe_value(note, f"note:{item['aweme_id']}")
     return note
+
+
+# --- Agent analysis: display-only summary ---------------------------------
+# The summary is plain prose ("what this video is about") written by an agent
+# that reads the transcript. It lives BELOW frontmatter, directly under the H1.
+# It never enters frontmatter, the content hash, review.json or the adapter
+# framework, so B-plan backfill and drift detection keep working unchanged.
+
+SUMMARY_HEADING = "## 摘要"
+
+
+def _note_frontmatter(text: str) -> str:
+    if not text.startswith("---\n"):
+        raise ValueError("note is missing frontmatter")
+    end = text.find("\n---", 4)
+    if end < 0:
+        raise ValueError("note frontmatter is incomplete")
+    return text[: end + 4]
+
+
+def _note_body(text: str) -> str:
+    if not text.startswith("---\n"):
+        return text
+    end = text.find("\n---", 4)
+    if end < 0:
+        return text
+    return text[end + 4 :]
+
+
+def note_has_summary(text: str) -> bool:
+    """True when the note body already carries a ``## 摘要`` section."""
+    return re.search(r"(?m)^## 摘要[ \t]*$", _note_body(text)) is not None
+
+
+def note_transcript(text: str) -> str:
+    """Return the stored transcript body, without modifying the note."""
+    for marker in ("### 转录\n\n", "### 画面上的字\n\n"):
+        if marker in text:
+            rest = text.split(marker, 1)[1]
+            return rest.split("\n## ", 1)[0].strip()
+    return ""
+
+
+def apply_summary(text: str, summary: str) -> str:
+    """Insert or replace the ``## 摘要`` section directly under the H1.
+
+    Idempotent: applying the same summary twice yields identical text. Only the
+    body below frontmatter changes; frontmatter, transcript and raw material
+    stay byte-for-byte, so the ledger hash and B-plan backfill are untouched.
+    """
+    assert_safe_value(summary, "summary")
+    cleaned = summary.strip()
+    if not cleaned:
+        raise ValueError("summary must not be empty")
+    frontmatter = _note_frontmatter(text)
+    body = _note_body(text)
+    # Strip any existing 摘要 section (from its heading up to the next H2 or EOF),
+    # then rebuild it under the H1 with normalized spacing so re-apply is a no-op.
+    body_without = re.sub(r"(?ms)^## 摘要[ \t]*\n.*?(?=^## |\Z)", "", body, count=1)
+    h1 = re.search(r"(?m)^# [^\n]*$", body_without)
+    if not h1:
+        raise ValueError("note is missing an H1 heading")
+    tail = body_without[h1.end() :].lstrip("\n")
+    new_body = body_without[: h1.end()] + f"\n\n## 摘要\n\n{cleaned}\n\n" + tail
+    return frontmatter + new_body
+
+
+def analyze_pending(config: Config, *, include_summarized: bool = False) -> list[dict[str, Any]]:
+    """List notes in knowledge_dir that an agent still needs to summarize."""
+    pending: list[dict[str, Any]] = []
+    if not config.knowledge_dir.exists():
+        return pending
+    for path in sorted(config.knowledge_dir.glob("*.md")):
+        aweme_id = _frontmatter_string(path, "aweme_id")
+        if not aweme_id:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        has_summary = note_has_summary(text)
+        if has_summary and not include_summarized:
+            continue
+        pending.append(
+            {
+                "aweme_id": aweme_id,
+                "title": _frontmatter_string(path, "title") or "",
+                "note_path": str(path),
+                "has_summary": has_summary,
+                "transcript": note_transcript(text),
+            }
+        )
+    return pending
+
+
+def find_note_by_aweme_id(config: Config, aweme_id: str) -> Path | None:
+    """Resolve a promoted note by its frontmatter aweme_id."""
+    if not config.knowledge_dir.exists():
+        return None
+    for path in sorted(config.knowledge_dir.glob("*.md")):
+        if _frontmatter_string(path, "aweme_id") == aweme_id:
+            return path
+    return None
 
 
 def read_input(path: Path) -> list[dict[str, Any]]:
@@ -516,19 +684,13 @@ def validate_review(review: dict[str, Any]) -> list[dict[str, Any]]:
             "content_sha256",
             "note",
         }
-        optional = {"analysis"}
-        if set(item) - optional != required or not set(item) <= required | optional:
+        if set(item) != required:
             raise ValueError(f"review item {index} fields do not match schema")
         aweme_id = item["aweme_id"]
         if aweme_id in seen:
             raise ValueError(f"duplicate aweme_id in review: {aweme_id}")
         seen.add(aweme_id)
         base = {key: item[key] for key in required - {"content_sha256", "note", "observed_at"}}
-        if "analysis" in item:
-            normalized_analysis = _analysis({"analysis": item["analysis"]})
-            if normalized_analysis != item["analysis"]:
-                raise ValueError(f"invalid analysis fields for {aweme_id}")
-            base["analysis"] = item["analysis"]
         expected_hash = sha256_bytes(canonical_json(base))
         legacy_hash = sha256_bytes(canonical_json({**base, "observed_at": item["observed_at"]}))
         if item["content_sha256"] not in {expected_hash, legacy_hash}:
@@ -606,7 +768,7 @@ def _promotion_plan(
                 skipped += 1
                 continue
             raise ValueError(f"ledger content conflict for {aweme_id}")
-        final_path = config.knowledge_dir / f"{item['source']}-{aweme_id}.md"
+        final_path = resolve_note_path(config, item)
         if final_path.exists() and final_path.read_text(encoding="utf-8") != item["note"]:
             raise ValueError(f"untracked note conflict for {aweme_id}")
         pending.append(item)
@@ -670,17 +832,18 @@ def promote(
             connection.commit()
             return result
 
+        staged_names = allocate_note_names(config, pending, load_ledger_notes(config))
         staging = Path(tempfile.mkdtemp(prefix=".promote-", dir=config.knowledge_dir))
         try:
             for item in pending:
-                staged = staging / f"{item['source']}-{item['aweme_id']}.md"
+                staged = staging / staged_names[item["aweme_id"]]
                 staged.write_text(item["note"], encoding="utf-8")
                 with staged.open("r+b") as handle:
                     os.fsync(handle.fileno())
             for item in pending:
                 os.replace(
-                    staging / f"{item['source']}-{item['aweme_id']}.md",
-                    config.knowledge_dir / f"{item['source']}-{item['aweme_id']}.md",
+                    staging / staged_names[item["aweme_id"]],
+                    config.knowledge_dir / staged_names[item["aweme_id"]],
                 )
 
             now = utc_now()
@@ -691,7 +854,7 @@ def promote(
                     (
                         f"{item['source']}:{item['aweme_id']}",
                         _content_hash(item),
-                        f"{item['source']}-{item['aweme_id']}.md",
+                        staged_names[item["aweme_id"]],
                         review_hash,
                         now,
                     )

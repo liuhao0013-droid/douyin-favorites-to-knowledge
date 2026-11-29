@@ -1,8 +1,9 @@
 # 抖音收藏转本地知识库
 
+> **关于这个仓库**：本项目是基于 [tars1230/douyin-favorites-to-knowledge](https://github.com/tars1230/douyin-favorites-to-knowledge)（MIT License）修改的 fork，原 `LICENSE` 与版权声明完整保留。相比上游，本 fork 新增了**指定收藏夹同步**、**首次使用引导**、**可读笔记命名**、**摘要生成（三条入口）**等能力，详见 [FOLDER_SYNC.md](FOLDER_SYNC.md)。下方 README 为上游原文档；安装时请 clone **本仓库地址**以获取这些改造（文中出现的上游 clone 地址仅作示例）。本项目按现状提供，依赖的抖音私有接口可能随时变更。
+
 刷到有用的视频就收藏。需要整理时运行一次同步，新收藏会变成可搜索的本地 Markdown 笔记。默认采集**收藏**；用户明确说“喜欢/点赞”时才采集喜欢列表，二者绝不混用。
 
-[![CI](https://github.com/tars1230/douyin-favorites-to-knowledge/actions/workflows/ci.yml/badge.svg)](https://github.com/tars1230/douyin-favorites-to-knowledge/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 
@@ -29,7 +30,7 @@ Agent 会在缺少程序时优先从 Gitee 安装完整程序。你只需要确�
 ### 手动安装
 
 ```bash
-git clone https://gitee.com/tars123/douyin-favorites-to-knowledge.git
+git clone <本仓库地址>
 cd douyin-favorites-to-knowledge
 python3 -m venv .venv
 . .venv/bin/activate
@@ -74,7 +75,7 @@ Obsidian 初始化会做一次临时写入检查，并提供“收藏/喜欢”�
 
 飞书 webhook 配置后，通知失败只在同步结果中标为 `not_sent`，本地笔记和防重账本仍会正常写入。多维表模式当前会生成推荐字段（标题、来源类型、作者、原视频、标签、转录状态、沉淀时间、Obsidian 笔记）与授权提示；用户仍须在飞书中登录、创建或选择表格、授权应用并共享表格，Skill 不保存 App Secret 或 webhook。
 
-[GitHub](https://github.com/tars1230/douyin-favorites-to-knowledge) 保存源码、版本和问题反馈；[Gitee](https://gitee.com/tars123/douyin-favorites-to-knowledge) 提供国内下载，并自动同步 `main` 与正式标签。
+本仓库保存源码、版本和问题反馈。上游项目见 [tars1230/douyin-favorites-to-knowledge](https://github.com/tars1230/douyin-favorites-to-knowledge)。
 
 ## 转录说明（2.2 重要变更）
 

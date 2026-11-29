@@ -1,0 +1,132 @@
+# 指定收藏夹同步（本 fork 的改造说明）
+
+本仓库基于上游 `tars1230/douyin-favorites-to-knowledge` v2.3.6 修改，**原 LICENSE 与版权声明完整保留**（MIT License, Copyright (c) 2026 Cheng Chen (tars1230)）。本文件说明本 fork 相比上游新增的能力与用法。
+
+## 新增能力一览
+
+| 文件 | 改动 |
+|---|---|
+| `src/douyin_favorites_knowledge/browser_collector.py` | 新增 `collects/list/` 与 `collects/video/list/` 两个端点；`BrowserCollector`、`_collect`、`collect_browser_favorites` 串入 `folder_id` / `folder_ids`（支持多夹一次批量）；`fetch_page` 在指定 folder_id 时切到 **GET + `collects_id`**；`list_folders()` 返回**名称 + 视频数（`total_number`）+ folder_id** |
+| `src/douyin_favorites_knowledge/workflow.py` | **命名改造**：新增 `note_filename()`（日期_作者_标题，不含 aweme_id）、`resolve_note_path()`（账本 `note_name` → frontmatter 扫描兜底）、`allocate_note_names()`（重名 -2）；`promote` 落盘写可读名并把 name 存进账本；`_note_path` 走寻址链。**删研判**：删 `ANALYSIS_FIELDS`、`_analysis()`、`normalize_item` 的 analysis、`render_note` 的 `## 要点`/`## 研判` 段、review schema 的 analysis 可选字段 |
+| `src/douyin_favorites_knowledge/cli.py` | 新增 `list-folders`、`setup-folders` 子命令；`sync`、`daily`、`scan` 新增 `--folder-id`；未传时按配置 `sync_folders`（引导勾选的夹）同步；B 方案回填改用 `resolve_note_path` |
+| `src/douyin_favorites_knowledge/config.py` | Config 新增 `sync_folders: tuple[str, ...]`（选中的 folder_id，仅存本机配置）；`load_config` 允许并校验该字段 |
+| `src/douyin_favorites_knowledge/summary_provider.py` | **新增**：OpenAI 兼容接口的摘要生成器（`analyze-auto` 用），走 `/v1/chat/completions`，默认硅基流动免费模型 |
+
+账本与防重逻辑不变（key 仍为 `source:aweme_id`；hash 语义未动）。
+
+## 首次使用引导流程
+
+第一次扫码登录后，请先做这一步，**不要直接同步**——这样你只会把真正想要的收藏夹同步进来，而不是整个账号：
+
+1. 列出当前账号**所有**收藏夹：名称 + 每个夹内视频数量（`list-folders`，字段 `total_number`）；
+2. 从中勾选要同步哪些夹（可多选）：`setup-folders`（交互选择，或 `--select id1,id2` 非交互）；
+3. 选中的 folder_id 存进**本机配置** `sync_folders`，之后 `sync`/`daily`/`scan` 不带 `--folder-id` 时按这个列表同步。
+
+`folder_id` 和收藏夹名属于你的个人数据，只存本机 config.json，**请勿硬编码进仓库或提交**；`--folder-id` 可临时覆盖配置。
+
+## 用法
+
+```bash
+# 1. 登录抖音（需本人扫码，只在首次或登录过期时做）
+douyin-favorites-knowledge login
+
+# 2. 列出当前账号的收藏夹（名称 + 视频数 + folder_id）
+douyin-favorites-knowledge list-folders
+
+# 3. 首次引导：勾选要同步的收藏夹，写入本机配置（交互或 --select）
+douyin-favorites-knowledge setup-folders
+douyin-favorites-knowledge setup-folders --select <folder_id1>,<folder_id2>
+
+# 4. 同步（不带 --folder-id 时按配置里选中的夹；带则临时覆盖）
+douyin-favorites-knowledge sync
+
+# 也可以先预览、再审核入库
+douyin-favorites-knowledge scan --review review.json
+douyin-favorites-knowledge review --review review.json --approve-all --approval approval.json
+douyin-favorites-knowledge promote --review review.json --approval approval.json
+```
+
+知识库输出目录在 `setup` 时由你自己指定（默认建议一个本地 Markdown 目录）。
+
+### 笔记命名
+
+格式：`YYYY-MM-DD_作者_标题.md`（时间取 `observed_at` 采集日期；作者为空省略；标题清洗非法字符、换行折叠、截 60 字；重名加 `-2`）。**aweme_id 不进文件名**，寻址走两条：
+
+1. 账本 `promotions.note_name` 按 `source:aweme_id` 查落盘名（主路径，标题改了也不改名）；
+2. 账本丢失时扫 `knowledge_dir/*.md` 读 frontmatter 的 `aweme_id/source` 建兜底索引。
+
+已有旧命名笔记可迁移：重命名 + 账本 `note_name` 更新，**hash 不重算**（文件名不进 hash）。迁移前建议备份账本 `ledger.sqlite3`。
+
+### 研判字段删除
+
+上游原生的 6 个 analysis 字段（`content_summary`/`value_judgment`/`deep_analysis`/`extensions`/`action_items`/`related_knowledge`）在本 fork 删除——它们是空壳（仓库无 prompt、无内置模型调用）。笔记只放**待处理的原始材料 + 转录**；把内容拆解成原子、沉淀进知识库是另一条流程。config/cli 的 analysis **adapter 阶段配置**保留（通用框架，供未来 agent 入口复用），只是不再渲染进笔记。
+
+## 摘要（三入口，互不依赖）
+
+摘要是**纯展示**的一段话（这篇讲什么），只写在笔记 H1 下方的 `## 摘要` 段，不进 frontmatter / content hash / 账本 / review。
+
+### 入口一：`sync` 内置（默认开）
+
+一条命令跑完整链路：**采集 → 转录 → review/promote 入库 → 对新入库笔记生成摘要并写回**。摘要环节放在 promote **之后**，原因：review 的 `validate_review` 严格校验 `note == render_note(item)` 且字段白名单固定，摘要塞进 item 会让入库校验失败；放在入库后写回则 frontmatter/content hash/账本/review 全部零改动。
+
+```bash
+douyin-favorites-knowledge sync               # 入库后自动生成摘要（默认开）
+douyin-favorites-knowledge sync --no-summary   # 跳过摘要，只入库
+```
+
+- 只对**本次新入库**的条目生成（已有笔记的摘要不动，也不会重新调 API）；`--dry-run` 不生成。
+- 缺 key 或 API 失败按条隔离：`sync` 仍返回 `committed`，笔记照常入库，结果里带 `summary_errors` / `summary_error_details` / `summary_skip_reason`，不会回滚。
+
+### 入口二：agent 直用（零 API key）
+
+```bash
+# 1) 列出待分析的笔记（含转录正文），任何 agent 读它即可生成摘要
+douyin-favorites-knowledge analyze-pending
+# 已带摘要的默认隐藏；--include-summarized 可全列
+
+# 2) 把摘要幂等写入笔记 H1 下方的 ## 摘要 段
+douyin-favorites-knowledge analyze-apply --aweme-id <ID> --summary "这段讲什么……"
+# 或 --note <笔记路径> / --summary-file <文件>；--dry-run 只预览
+```
+
+关键设计：先剥离已有 `## 摘要` 段再重建，重复 apply 字节一致（`unchanged`）；再次 apply 用新文本直接替换旧摘要；`_saved_voice_transcript_fields` 从 `### 转录` 抠转录，摘要在其上方不影响解析。
+
+### 入口三：API 自动摘要 `analyze-auto`
+
+```bash
+# 用 OpenAI 兼容接口自动生成摘要（默认硅基流动 Qwen/Qwen3-8B 免费模型）
+douyin-favorites-knowledge analyze-auto
+# 只处理指定条 / 覆盖已有摘要 / 只预览不写：
+douyin-favorites-knowledge analyze-auto --aweme-id <ID> --force --dry-run
+# 换模型或端点：--model <模型名> --endpoint <chat/completions 地址>
+# 前置：环境变量 SILICONFLOW_API_KEY（与转录共用同一把 key）
+```
+
+模型输出经 `<think>` 剥离 + `assert_safe_value` 双重过滤；转录默认最多送 16000 字符（超出截断并在结果里标 `truncated:true`）。API key 只走环境变量，不写进配置或笔记，错误信息经 `safe_error_message` 脱敏。单条 API 失败被隔离成 `status:error`，不中断其它条目、不写坏笔记。
+
+## 接口适配说明（供排查同步失败）
+
+上游字段映射是照公开端点清单写的，与抖音真实接口有出入。本 fork 按实际抓包修正：
+
+| 位置 | 上游（公开清单） | 本 fork（实测修正） |
+|---|---|---|
+| `list_folders()` 响应字段 | `data.folders/collects/...`，id 取 `id/folder_id/...` | **`data.collects_list`**，id 取 **`collects_id_str`**（`collects_id` 是大整数，JS 会丢精度，必须用 `_str` 版）；名称 `collects_name` |
+| `fetch_page()` 指定夹 | POST + `folder_id` 参数 | **GET + `collects_id` 参数**（POST 可能被风控 403） |
+| 请求时机 | `navigate()` 后立即 fetch | **需等约 3 秒**让页面脚本建立签名上下文；`list_folders()` 和 `_collect()` 都已加 `wait_for_timeout(3000)` |
+
+抖音私有接口随时可能变更，上游作者无义务跟进修复；如遇 403，请按上述三点先自查。
+
+### 反复同步报 `promoted item changed` 的根因
+
+`play_url`/`play_urls`（CDN 临时地址）**不进 hash**——`workflow.py::normalize_item` 是白名单构造，该字段在入库前就被丢弃。真正导致 hash 变化的是**转录结果非确定性**：语音识别模型对同一段音频两次输出可能不同（个别字词和字数差异），从而让 hash 不一致。本 fork 用 B 方案修复：`cli.py` 的 `_saved_voice_transcript_fields()` 与 `_apply_stages_skipping_promoted()` 在采集后按 `source:aweme_id` 查账本，**已入库条目从已存笔记回填 transcript/transcript_source/transcript_status，不再调转录 API**；只有新条目才转录。回填只动转录三字段，标题/描述/作者保持采集值——描述真变时拒绝回填，drift 检测仍生效。
+
+## 测试
+
+`synctest` 相关测试覆盖：摘要写入幂等/替换/frontmatter 与 hash 不变/B 方案回填解析、sync 内置摘要的自动写入与 `--no-summary` 开关、API 失败不回滚、dry-run 不生成（API 调用全部 mock，不烧额度）。Windows 上 `tearDown` 清理 sqlite 临时文件可能出现 `WinError 32` 的清理噪音，与断言无关。
+
+## 隐私与安全（上传/分享前必读）
+
+- 不要把 `SILICONFLOW_API_KEY`、抖音浏览器 profile / cookies、`config.json`、`review.json` / `approval.json`、真实收藏导出与生成的个人笔记、飞书 webhook 提交进仓库；Key 和 webhook 都只从环境变量读取。
+- 不要硬编码自己的 `folder_id` 或收藏夹名（属于个人数据），走命令行参数或本机配置。
+- 本仓库 **MIT 授权**：允许修改与再发布，但必须保留原 `LICENSE` 文件与版权声明；若在 README 中说明来源，请注明「基于 tars1230/douyin-favorites-to-knowledge 修改」并附原项目链接。
+- 项目按"现状"提供、无担保；依赖的抖音私有接口不受上游维护承诺覆盖。

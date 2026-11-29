@@ -16,6 +16,9 @@ from .media_kind import is_image_post
 
 COLLECTION_PAGE_URL = "https://www.douyin.com/user/self?showTab=favorite_collection"
 COLLECTION_API_URL = "https://www.douyin.com/aweme/v1/web/aweme/listcollection/"
+# 按收藏夹（folder）同步：先列收藏夹拿 folder_id，再按 folder_id 拉条目。
+COLLECTS_LIST_API_URL = "https://www.douyin.com/aweme/v1/web/collects/list/"
+COLLECTS_VIDEO_API_URL = "https://www.douyin.com/aweme/v1/web/collects/video/list/"
 LIKES_PAGE_URL = "https://www.douyin.com/user/self?showTab=like"
 LIKES_API_URL = "https://www.douyin.com/aweme/v1/web/aweme/favorite/"
 SOURCES = frozenset({"collection", "like"})
@@ -93,12 +96,15 @@ def _source_item(raw: dict[str, Any], observed_at: str, source: str = "collectio
 
 
 class BrowserCollector:
-    def __init__(self, profile_dir: Path | None = None, channel: str | None = None, source: str = "collection"):
+    def __init__(self, profile_dir: Path | None = None, channel: str | None = None, source: str = "collection", folder_id: str | None = None):
         if source not in SOURCES:
             raise ValueError("source must be collection or like")
+        if folder_id is not None and (not isinstance(folder_id, str) or not folder_id.strip()):
+            raise ValueError("folder_id must be a non-empty string when provided")
         self.profile_dir = (profile_dir or default_profile_dir()).expanduser().resolve()
         self.channel = channel
         self.source = source
+        self.folder_id = folder_id.strip() if folder_id else None
         self._playwright = None
         self._context = None
         self._page = None
@@ -184,7 +190,7 @@ class BrowserCollector:
         if self._page is None:
             raise ValueError("browser is not open")
         result = await self._page.evaluate(
-            r"""async ({apiUrl, cursor, count, source}) => {
+            r"""async ({apiUrl, cursor, count, source, folderId, collectsVideoApiUrl}) => {
                 const params = new URLSearchParams({
                     device_platform: 'webapp',
                     aid: '6383',
@@ -196,11 +202,23 @@ class BrowserCollector:
                 });
                 let response;
                 if (source === 'collection') {
-                    const body = new URLSearchParams({count: String(count), cursor: String(cursor)});
-                    response = await fetch(apiUrl + '?' + params.toString(), {
-                        method: 'POST', credentials: 'include',
-                        headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: body.toString(),
-                    });
+                    let target = apiUrl;
+                    if (folderId) {
+                        // 指定收藏夹：2026-11-27 真机实测，端点是 collects/video/list/，
+                        // 参数名 collects_id，且必须用 GET（POST 会被 ArgusSecurity 403）。
+                        target = collectsVideoApiUrl;
+                        params.set('collects_id', folderId);
+                        params.set('count', String(count));
+                        params.set('cursor', String(cursor));
+                        response = await fetch(target + '?' + params.toString(), {credentials: 'include'});
+                    } else {
+                        // 默认全量收藏：保持上游原行为（POST + count/cursor）不动。
+                        const body = new URLSearchParams({count: String(count), cursor: String(cursor)});
+                        response = await fetch(target + '?' + params.toString(), {
+                            method: 'POST', credentials: 'include',
+                            headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: body.toString(),
+                        });
+                    }
                 } else {
                     const scripts = [...document.scripts].map(node => node.textContent || '').join('\n');
                     const match = scripts.match(/"sec_user_id"\s*:\s*"([^"]+)"/) || scripts.match(/sec_user_id=([^&"\s]+)/);
@@ -217,9 +235,9 @@ class BrowserCollector:
                 return {
                     ok: data.status_code === 0,
                     status_code: data.status_code,
-                    cursor: Number(source === 'collection' ? data.cursor || 0 : data.max_cursor || 0),
+                    cursor: Number(source === 'collection' ? (data.cursor || data.max_cursor || 0) : data.max_cursor || 0),
                     has_more: Boolean(data.has_more),
-                    items: (data.aweme_list || []).map(item => ({
+                    items: (data.aweme_list || data.collects || data.collection_list || data.list || []).map(item => ({
                         aweme_id: String(item.aweme_id || ''),
                         description: item.desc || '',
                         author: item.author ? item.author.nickname || '' : '',
@@ -251,11 +269,69 @@ class BrowserCollector:
                     })),
                 };
             }""",
-            {"apiUrl": self.source == "collection" and COLLECTION_API_URL or LIKES_API_URL, "cursor": cursor, "count": count, "source": self.source},
+            {
+                "apiUrl": self.source == "collection" and COLLECTION_API_URL or LIKES_API_URL,
+                "cursor": cursor,
+                "count": count,
+                "source": self.source,
+                "folderId": self.folder_id if self.source == "collection" else None,
+                "collectsVideoApiUrl": COLLECTS_VIDEO_API_URL,
+            },
         )
         if not isinstance(result, dict):
             raise ValueError("Douyin returned an invalid collection response")
         return result
+
+    async def list_folders(self) -> list[dict[str, str]]:
+        """列出当前账号的收藏夹（folder_id + 名称），不输出 Cookie 或凭据。"""
+        if self._page is None:
+            raise ValueError("browser is not open")
+        # 2026-11-27 真机实测：navigate 后需等页面脚本建立 uifid/签名上下文，
+        # 立即请求会被 ArgusSecurity 403。等 3 秒再请求。
+        await self._page.wait_for_timeout(3000)
+        result = await self._page.evaluate(
+            r"""async ({apiUrl}) => {
+                const params = new URLSearchParams({
+                    device_platform: 'webapp',
+                    aid: '6383',
+                    channel: 'channel_pc_web',
+                    cookie_enabled: String(navigator.cookieEnabled),
+                    browser_language: navigator.language || 'zh-CN',
+                    browser_platform: navigator.platform || '',
+                    browser_name: 'Chrome',
+                    count: '100',
+                    cursor: '0',
+                });
+                const response = await fetch(apiUrl + '?' + params.toString(), {credentials: 'include'});
+                if (!response.ok) return {ok: false, http_status: response.status};
+                const data = await response.json();
+                // 2026-11-27 真机实测：真实字段是 collects_list，ID 用 collects_id_str
+                // （collects_id 是大整数，JS 会丢精度，必须用字符串版）。
+                const raw = data.collects_list || data.folders || data.collects || data.collection_list || data.list || [];
+                return {
+                    ok: data.status_code === 0,
+                    status_code: data.status_code,
+                    folders: raw.map(f => ({
+                        folder_id: String(f.collects_id_str || f.id || f.folder_id || f.collection_id || f.cid || ''),
+                        name: String(f.collects_name || f.name || f.title || ''),
+                        // 2026-11-27 实测：total_number 是该收藏夹内的视频数
+                        video_count: Number(f.total_number || 0),
+                    })).filter(f => f.folder_id),
+                };
+            }""",
+            {"apiUrl": COLLECTS_LIST_API_URL},
+        )
+        if not isinstance(result, dict) or not result.get("ok"):
+            raise ValueError("Douyin folder list access failed; login again and retry")
+        return [
+            {
+                "folder_id": str(f["folder_id"]),
+                "name": str(f.get("name") or ""),
+                "video_count": int(f.get("video_count") or 0),
+            }
+            for f in (result.get("folders") or [])
+            if isinstance(f, dict) and f.get("folder_id")
+        ]
 
     async def refresh_play_urls(self, aweme_id: str) -> list[str]:
         """Ask the logged-in page for a fresh play URL before the window closes."""
@@ -398,8 +474,9 @@ async def _collect(
     headed: bool,
     channel: str | None,
     source: str = "collection",
+    folder_id: str | None = None,
 ) -> list[dict[str, Any]]:
-    collector = BrowserCollector(channel=channel, source=source)
+    collector = BrowserCollector(channel=channel, source=source, folder_id=folder_id)
     await collector.open(headless=not headed)
     try:
         await collector.navigate()
@@ -408,9 +485,13 @@ async def _collect(
             if not interactive_login:
                 raise ValueError("Douyin login is required; run the login command first")
             await _login(timeout_seconds=300, channel=channel, source=source)
-            collector = BrowserCollector(channel=channel, source=source)
+            collector = BrowserCollector(channel=channel, source=source, folder_id=folder_id)
             await collector.open(headless=not headed)
             await collector.navigate()
+
+        # 2026-11-27 真机实测：navigate 后立即 fetch 会被 ArgusSecurity 403，
+        # 需等页面脚本建立 uifid/签名上下文（与 list_folders 同一问题）。
+        await collector._page.wait_for_timeout(3000)
 
         observed_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
         collected: dict[str, dict[str, Any]] = {}
@@ -455,21 +536,36 @@ def collect_browser_favorites(
     headed: bool = False,
     channel: str | None = None,
     source: str = "collection",
+    folder_id: str | None = None,
+    folder_ids: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     if max_items < 1 or max_items > 10_000:
         raise ValueError("max_items must be between 1 and 10000")
     if source not in SOURCES:
         raise ValueError("source must be collection or like")
+    # Normalize single folder_id and multiple folder_ids into one list.
+    selected = list(folder_ids or [])
+    if folder_id:
+        selected.append(folder_id)
+    selected = [str(fid).strip() for fid in selected if str(fid).strip()]
+    if selected and source != "collection":
+        raise ValueError("--folder-id only applies to source=collection")
+    targets: list[str | None] = selected or [None]
     try:
-        items = asyncio.run(
-            _collect(
-                max_items=max_items,
-                interactive_login=interactive_login,
-                headed=headed,
-                channel=channel,
-                source=source,
-            )
-        )
+        merged: dict[str, dict[str, Any]] = {}
+        for fid in targets:
+            for item in asyncio.run(
+                _collect(
+                    max_items=max_items,
+                    interactive_login=interactive_login,
+                    headed=headed,
+                    channel=channel,
+                    source=source,
+                    folder_id=fid,
+                )
+            ):
+                merged[item["aweme_id"]] = item
+        items = list(merged.values())
     except ValueError:
         raise
     except Exception as exc:
@@ -477,3 +573,24 @@ def collect_browser_favorites(
     if headed:
         print("名单已抓完，浏览器窗口已关闭。接下来做转写。窗口关掉不是闪退。", file=sys.stderr)
     return items
+
+
+def list_douyin_folders(*, headed: bool = False, channel: str | None = None) -> list[dict[str, str]]:
+    """列出当前登录账号的抖音收藏夹，返回 folder_id 和名称，不含任何凭据。"""
+    async def _run() -> list[dict[str, str]]:
+        collector = BrowserCollector(channel=channel, source="collection")
+        await collector.open(headless=not headed)
+        try:
+            await collector.navigate()
+            if not await collector.authenticated():
+                raise ValueError("Douyin login is required; run the login command first")
+            return await collector.list_folders()
+        finally:
+            await collector.close()
+
+    try:
+        return asyncio.run(_run())
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError("browser folder listing failed; close other sync processes and retry") from exc
