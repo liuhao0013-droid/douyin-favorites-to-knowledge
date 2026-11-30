@@ -25,8 +25,9 @@ SCHEMA_VERSION = 1
 AWEME_ID = re.compile(r"^[0-9]{6,30}$")
 SOURCES = frozenset({"collection", "like", "import"})
 # Non-identity metadata. Nickname changes must not abort sync or overwrite the note body.
-# Identity is the ledger key (source + aweme_id). Title, description, transcript, tags,
-# tags and transcript status stay content-critical.
+# Identity is the ledger key (source + aweme_id). Title, description and transcript
+# stay content-critical. The old ``tags`` field was removed; legacy ledgers are
+# migrated on first sync by _hash_matches_legacy_tags.
 METADATA_FIELDS = ("author",)
 METADATA_DRIFT_HINT = (
     "作者昵称等元数据有变化，本次没有改写笔记。"
@@ -66,6 +67,50 @@ def _content_hash(item: dict[str, Any]) -> str:
 
 def _legacy_content_hash(item: dict[str, Any], observed_at: str) -> str:
     return sha256_bytes(canonical_json(_content_hash_payload(item, observed_at=observed_at)))
+
+
+def _frontmatter_tags(path: Path) -> list[str] | None:
+    """Read a legacy ``tags`` list from an already promoted note."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    if not text.startswith("---\n"):
+        return None
+    end = text.find("\n---", 4)
+    if end < 0:
+        return None
+    for line in text[4:end].splitlines():
+        if not line.startswith("tags:"):
+            continue
+        try:
+            value = json.loads(line.split(":", 1)[1].strip())
+        except json.JSONDecodeError:
+            return None
+        if isinstance(value, list) and all(isinstance(tag, str) for tag in value):
+            return value
+        return None
+    return None
+
+
+def _hash_matches_legacy_tags(item: dict[str, Any], note_path: Path, known_hash: str) -> bool:
+    """Match a ledger hash written before ``tags`` was removed from the schema.
+
+    Old notes still carry a ``tags`` line in frontmatter. Restoring that field
+    reproduces the original hash, so first sync after the upgrade recognizes
+    the item as already promoted and migrates the ledger to the new hash.
+    Returns False when the note has no legacy tags field (a genuinely new note).
+    """
+    tags = _frontmatter_tags(note_path)
+    if tags is None:
+        return False
+    restored = dict(item)
+    restored["tags"] = sorted(set(tag.strip() for tag in tags if tag.strip()))
+    observed_at = _observed_at_from_note(note_path)
+    candidates = {_content_hash(restored)}
+    if observed_at is not None:
+        candidates.add(_legacy_content_hash(restored, observed_at))
+    return known_hash in candidates
 
 
 _FILENAME_BAD_CHARS = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
@@ -237,9 +282,9 @@ def _restored_hash_matches(item: dict[str, Any], known_hash: str, note_path: Pat
     if _content_hash(item) == known_hash:
         return True
     observed_at = _observed_at_from_note(note_path)
-    if observed_at is None:
-        return False
-    return _legacy_content_hash(item, observed_at) == known_hash
+    if observed_at is not None and _legacy_content_hash(item, observed_at) == known_hash:
+        return True
+    return _hash_matches_legacy_tags(item, note_path, known_hash)
 
 
 def _metadata_drift(config: Config, item: dict[str, Any], known_hash: str) -> dict[str, Any] | None:
@@ -327,10 +372,12 @@ def _hash_matches_ledger(
 ) -> bool:
     if known_hash == item["content_sha256"]:
         return True
-    observed_at = _observed_at_from_note(_note_path(config, item))
-    if observed_at is None:
-        return False
-    if _legacy_content_hash(item, observed_at) != known_hash:
+    note_path = _note_path(config, item)
+    observed_at = _observed_at_from_note(note_path)
+    legacy_match = observed_at is not None and _legacy_content_hash(item, observed_at) == known_hash
+    if not legacy_match and _hash_matches_legacy_tags(item, note_path, known_hash):
+        legacy_match = True
+    if not legacy_match:
         return False
     if persist:
         _rewrite_content_hash(config, item, connection)
@@ -347,9 +394,6 @@ def normalize_item(raw: dict[str, Any]) -> dict[str, Any]:
     title = _text(raw, "title") or _text(raw, "description")
     if not title:
         raise ValueError(f"item {aweme_id} has no title or description")
-    tags = raw.get("tags") or []
-    if not isinstance(tags, list) or not all(isinstance(tag, str) and tag.strip() for tag in tags):
-        raise ValueError(f"item {aweme_id} tags must be non-empty strings")
     transcript = _text(raw, "transcript")
     source = _text(raw, "source") or "import"
     if source not in SOURCES:
@@ -362,7 +406,6 @@ def normalize_item(raw: dict[str, Any]) -> dict[str, Any]:
         "transcript": transcript,
         "transcript_source": _text(raw, "transcript_source") or ("provided" if transcript else "none"),
         "transcript_status": _text(raw, "transcript_status") or ("success" if transcript else "not_requested"),
-        "tags": sorted(set(tag.strip() for tag in tags)),
         "observed_at": _text(raw, "observed_at"),
         "source_url": f"https://www.douyin.com/video/{aweme_id}",
         "source": source,
@@ -381,7 +424,6 @@ def render_note(item: dict[str, Any]) -> str:
         f"author: {quote(item['author'])}",
         f"source_url: {quote(item['source_url'])}",
         f"observed_at: {quote(item['observed_at'])}",
-        f"tags: {json.dumps(item['tags'], ensure_ascii=False)}",
         f"source: {quote(item['source'])}",
         f"transcript_source: {quote(item['transcript_source'])}",
         f"transcript_status: {quote(item['transcript_status'])}",
@@ -677,7 +719,6 @@ def validate_review(review: dict[str, Any]) -> list[dict[str, Any]]:
             "transcript",
             "transcript_source",
             "transcript_status",
-            "tags",
             "observed_at",
             "source_url",
             "source",

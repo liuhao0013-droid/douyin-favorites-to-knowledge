@@ -701,8 +701,8 @@ def _saved_voice_transcript_fields(note: str, description: str) -> dict[str, str
 def _apply_stages_skipping_promoted(raw_items: list[dict], config: Config) -> list[dict]:
     """Transcribe only new items; reuse stored transcripts for promoted ones.
 
-    Only the transcript fields are restored. Title, description, author and
-    tags are left as collected, so genuine content changes are still detected
+    Only the transcript fields are restored. Title, description and author
+    are left as collected, so genuine content changes are still detected
     by ``build_review``. Items without a note fall back to normal transcription.
     """
     known = load_ledger(config)

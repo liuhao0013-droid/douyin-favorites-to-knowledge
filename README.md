@@ -389,7 +389,7 @@ douyin-favorites-knowledge logout
 | 分析 | 本地模型、MiniMax 或其他 adapter |
 | 通知 | 飞书或其他 adapter |
 
-MiniMax 不是必需项，本地模型也不写死。不同电脑可以选择不同模型。具体能力通过 `module:function` adapter 接入；当前仓库不自动安装模型运行时、MiniMax 客户端或飞书机器人。分析默认关闭；启用后 adapter 返回 `{"analysis": {"content_summary": "…", "value_judgment": "…", "deep_analysis": "…", "extensions": "…", "action_items": "…", "related_knowledge": "…"}}`，非空字段才写入笔记。`tags` 仍可由 adapter 单独返回；不要把模型推理过程写入任一字段。
+MiniMax 不是必需项，本地模型也不写死。不同电脑可以选择不同模型。具体能力通过 `module:function` adapter 接入；当前仓库不自动安装模型运行时、MiniMax 客户端或飞书机器人。分析默认关闭；启用后 adapter 返回的 `analysis` 字段当前不写入笔记（收件箱只留原始材料，加工在别的流程做），不要把模型推理过程写入任一字段。旧的 `tags` 字段已从 schema 移除，旧笔记会在首次同步时自动迁移。
 
 完整配置结构见 [config/config.schema.json](config/config.schema.json)。修改前先完成一次默认 `setup -> sync`，并确认 adapter 能在当前虚拟环境中导入。所有凭据只能来自环境变量、系统钥匙串或 Secret Manager。
 
@@ -404,7 +404,7 @@ def transcribe(item: dict, context: dict) -> dict:
     return {"transcript": "..."}
 
 def analyze(item: dict, context: dict) -> dict:
-    return {"tags": ["主题"], "description": "..."}
+    return {"description": "..."}
 
 def notify(event: dict, context: dict) -> None:
     ...

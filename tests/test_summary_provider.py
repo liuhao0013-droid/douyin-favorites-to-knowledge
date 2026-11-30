@@ -117,7 +117,6 @@ class AnalyzeAutoCliTests(unittest.TestCase):
                 "transcript": "这是口播转录正文。",
                 "transcript_source": "provided",
                 "transcript_status": "success",
-                "tags": [],
                 "observed_at": "2026-11-28T00:00:00+00:00",
                 "source": "import",
             }

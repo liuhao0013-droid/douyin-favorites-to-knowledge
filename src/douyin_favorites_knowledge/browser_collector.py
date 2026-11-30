@@ -68,7 +68,6 @@ def _source_item(raw: dict[str, Any], observed_at: str, source: str = "collectio
         "transcript": "",
         "transcript_source": "none",
         "transcript_status": "not_requested",
-        "tags": [],
         "observed_at": observed_at,
         "source": source,
         "play_url": str(raw.get("play_url") or "").strip(),

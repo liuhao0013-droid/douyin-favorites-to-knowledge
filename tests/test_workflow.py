@@ -25,6 +25,8 @@ from douyin_favorites_knowledge.cli import (  # noqa: E402
 )
 from douyin_favorites_knowledge.config import default_config_path, load_config  # noqa: E402
 from douyin_favorites_knowledge.workflow import (  # noqa: E402
+    _content_hash,
+    _hash_matches_legacy_tags,
     _legacy_content_hash,
     analyze_pending,
     apply_summary,
@@ -690,7 +692,6 @@ class WorkflowTests(unittest.TestCase):
             "transcript": "",
             "transcript_source": "siliconflow_sensevoice",
             "transcript_status": "skipped_image",
-            "tags": [],
             "observed_at": "2026-10-13T00:00:00+00:00",
             "source_url": "https://www.douyin.com/video/7000000000000000001",
             "source": "collection",
@@ -710,7 +711,6 @@ class WorkflowTests(unittest.TestCase):
             "transcript": spoken_looking,
             "transcript_source": "siliconflow_paddleocr",
             "transcript_status": "screen_text",
-            "tags": [],
             "observed_at": "2026-10-14T00:00:00+00:00",
             "source_url": "https://www.douyin.com/video/7000000000000000001",
             "source": "collection",
@@ -957,7 +957,6 @@ class WorkflowTests(unittest.TestCase):
                 calls.append((context["stage"], context["provider"], context["model"]))
                 self.assertEqual(item["transcript"], "本地转录结果")
                 return {
-                    "tags": ["自动分析"],
                     "analysis": {
                         "content_summary": "视频讲解了公开仓库的发布流程。",
                         "value_judgment": "4/5：可以直接复用。",
@@ -995,7 +994,7 @@ class WorkflowTests(unittest.TestCase):
         )
         review = json.loads(self.review.read_text(encoding="utf-8"))
         self.assertEqual(review["items"][0]["transcript"], "本地转录结果")
-        self.assertEqual(review["items"][0]["tags"], ["自动分析"])
+        self.assertNotIn("tags", review["items"][0])
         # Analysis payloads are no longer rendered into notes (2026-11-27 fork decision):
         # the inbox holds only raw material, and atomization happens in a separate flow.
         self.assertNotIn("## 要点", review["items"][0]["note"])
@@ -1281,7 +1280,6 @@ class WorkflowTests(unittest.TestCase):
                 "author": "Fixture Creator",
                 "description": "Added while nicknames drifted.",
                 "transcript": "This note is new and should still be promoted.",
-                "tags": ["fixture"],
                 "observed_at": "2026-07-26T00:00:00+00:00",
             }
         )
@@ -1316,7 +1314,6 @@ class WorkflowTests(unittest.TestCase):
                 "aweme_id": "7000000000000000003",
                 "title": "Should not be written",
                 "description": "Sync must stop before this note exists.",
-                "tags": ["fixture"],
             }
         )
         code, _, stderr = self._sync_items(items)
@@ -1368,7 +1365,7 @@ class WorkflowTests(unittest.TestCase):
         items[0]["author"] = "妙妙屋（AI 拾宝中）"
         items[0]["title"] = "Changed title must stay protected"
         items[1]["author"] = "妙妙屋（AI 拾宝版）"
-        items[1]["tags"] = ["workflow", "fixture", "extra"]
+        items[1]["description"] = "Changed description must stay protected"
         code, _, stderr = self._sync_items(items)
         self.assertEqual(code, 1)
         self.assertIn("manual migration required", stderr)
@@ -1396,18 +1393,6 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(review["drifts"][0]["fields"], ["author"])
         self.assertEqual(self._note_text("7000000000000000001"), before)
 
-    def test_tags_only_change_stays_a_content_conflict(self):
-        code, _, stderr = self._sync_items(self._fixture_items())
-        self.assertEqual(code, 0, stderr)
-        self._set_drift_policy("auto_update_metadata")
-        before = self._note_text("7000000000000000001")
-        items = self._fixture_items()
-        items[0]["tags"] = ["workflow", "fixture", "extra"]
-        code, _, stderr = self._sync_items(items)
-        self.assertEqual(code, 1)
-        self.assertIn("manual migration required", stderr)
-        self.assertEqual(self._note_text("7000000000000000001"), before)
-
     def test_sync_list_drift_reports_every_drift_without_writing(self):
         code, _, stderr = self._sync_items(self._fixture_items())
         self.assertEqual(code, 0, stderr)
@@ -1433,7 +1418,6 @@ class WorkflowTests(unittest.TestCase):
                 "aweme_id": "7000000000000000003",
                 "title": "Not written during list-drift",
                 "description": "Inspection must not promote this.",
-                "tags": ["fixture"],
             }
         )
         listed, payload, stderr = self._sync_items(items, "--list-drift")
@@ -1468,7 +1452,6 @@ class WorkflowTests(unittest.TestCase):
                 "aweme_id": "7000000000000000003",
                 "title": "Dry run candidate",
                 "description": "Must not be written.",
-                "tags": ["fixture"],
             }
         )
         code, payload, stderr = self._sync_items(items, "--dry-run")
@@ -1554,7 +1537,6 @@ class AgentSummaryTests(unittest.TestCase):
                 "transcript": "这是口播转录正文。",
                 "transcript_source": "provided",
                 "transcript_status": "success",
-                "tags": [],
                 "observed_at": "2026-11-28T00:00:00+00:00",
                 "source": "import",
             }
@@ -1618,7 +1600,6 @@ class AgentSummaryTests(unittest.TestCase):
                 "transcript": note_transcript(once),
                 "transcript_source": self.item["transcript_source"],
                 "transcript_status": self.item["transcript_status"],
-                "tags": self.item["tags"],
                 "observed_at": self.item["observed_at"],
                 "source": self.item["source"],
             }
@@ -1669,6 +1650,67 @@ class AgentSummaryTests(unittest.TestCase):
         self.assertIsNotNone(fields)
         self.assertEqual(fields["transcript"], self.item["transcript"])
         self.assertEqual(fields["transcript_status"], self.item["transcript_status"])
+
+
+class LegacyTagsMigrationTests(unittest.TestCase):
+    """Notes written before ``tags`` was removed must still match their ledger hash."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.root = Path(self.temp.name)
+        self.base = {
+            "aweme_id": "7712397752893820201",
+            "title": "旧笔记标题",
+            "author": "旧作者",
+            "description": "desc",
+            "transcript": "transcript body",
+            "transcript_source": "siliconflow_sensevoice",
+            "transcript_status": "success",
+            "observed_at": "2026-11-27T14:50:07+00:00",
+            "source_url": "https://www.douyin.com/video/7712397752893820201",
+            "source": "collection",
+        }
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def _write_old_note(self, tags, new_item):
+        # Old notes carried a normalized ``tags`` line in frontmatter.
+        note = render_note(new_item).replace(
+            "observed_at:", f"tags: {json.dumps(tags, ensure_ascii=False)}\nobserved_at:", 1
+        )
+        path = self.root / "old.md"
+        path.write_text(note, encoding="utf-8")
+        return path
+
+    def test_empty_legacy_tags_match_old_hash(self):
+        new_item = dict(self.base)
+        old_item = dict(self.base)
+        old_item["tags"] = []
+        old_hash = _content_hash(old_item)
+        path = self._write_old_note([], new_item)
+        self.assertTrue(_hash_matches_legacy_tags(new_item, path, old_hash))
+
+    def test_normalized_legacy_tags_match_old_hash(self):
+        new_item = dict(self.base)
+        tags = ["bar", "foo"]
+        old_item = dict(self.base)
+        old_item["tags"] = tags
+        old_hash = _content_hash(old_item)
+        path = self._write_old_note(tags, new_item)
+        self.assertTrue(_hash_matches_legacy_tags(new_item, path, old_hash))
+
+    def test_new_hash_is_not_mistaken_for_legacy(self):
+        new_item = dict(self.base)
+        new_hash = _content_hash(new_item)
+        path = self._write_old_note([], new_item)
+        self.assertFalse(_hash_matches_legacy_tags(new_item, path, new_hash))
+
+    def test_note_without_legacy_tags_returns_false(self):
+        new_item = dict(self.base)
+        path = self.root / "new.md"
+        path.write_text(render_note(new_item), encoding="utf-8")
+        self.assertFalse(_hash_matches_legacy_tags(new_item, path, "some-hash"))
 
 
 if __name__ == "__main__":
