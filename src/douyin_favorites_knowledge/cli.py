@@ -35,6 +35,7 @@ from .workflow import (
     build_approval,
     build_review,
     find_note_by_aweme_id,
+    LEGACY_SOURCES,
     load_ledger,
     note_transcript,
     promote,
@@ -495,6 +496,7 @@ def _setup_folders(args: argparse.Namespace) -> int:
     config = load_config(config_path)
     raw = dict(config.raw)
     raw["sync_folders"] = list(dict.fromkeys(chosen))
+    raw["sync_folder_names"] = {fid: by_id[fid]["name"] for fid in chosen if fid in by_id}
     _save_config(config_path, raw)
     selected = [
         {"folder_id": fid, "name": by_id[fid]["name"], "video_count": by_id[fid]["video_count"]}
@@ -554,6 +556,7 @@ def _xhs_setup_boards(args: argparse.Namespace) -> int:
     config = load_config(config_path)
     raw = dict(config.raw)
     raw["sync_folders"] = list(dict.fromkeys(chosen))
+    raw["sync_folder_names"] = {bid: by_id[bid]["name"] for bid in chosen if bid in by_id}
     _save_config(config_path, raw)
     selected = [
         {"board_id": bid, "name": by_id[bid]["name"], "note_count": by_id[bid]["note_count"]}
@@ -879,9 +882,18 @@ def _apply_stages_skipping_promoted(raw_items: list[dict], config: Config) -> li
     fresh: list[dict] = []
     reused: list[dict] = []
     for item in raw_items:
-        source = str(item.get("source") or "collection")
         aweme_id = str(item.get("aweme_id") or "")
-        if f"{source}:{aweme_id}" not in known:
+        source = str(item.get("source") or "collection")
+        # 新采集器显式带 platform；旧格式（无 platform，如手工 import/fixture）
+        # 只用 legacy source key 判定，避免平台 fallback 误命中导致转录被回填。
+        if item.get("platform"):
+            platform = str(item["platform"])
+            already = f"{platform}:{aweme_id}" in known or f"{source}:{aweme_id}" in known
+        else:
+            already = f"{source}:{aweme_id}" in known or (
+                source in LEGACY_SOURCES and aweme_id in known
+            )
+        if not already:
             fresh.append(item)
             continue
         note_path = resolve_note_path(config, item)
@@ -1135,10 +1147,16 @@ def _sync_collected(args: argparse.Namespace, config: Config, report_date: date 
     folder_ids = _selected_folder_ids(args, config)
     if folder_ids:
         collect_kwargs["folder_ids"] = folder_ids
+    if config.sync_folder_names:
+        collect_kwargs["folder_names"] = config.sync_folder_names
     raw_items = collect_browser_favorites(**collect_kwargs)
-    mismatched = [item for item in raw_items if item.get("source") and item["source"] != args.source]
+    # 采集器如今用 platform 标记平台；source 是可读收藏夹名，不再等于采集模式 token。
+    mismatched = [
+        item for item in raw_items
+        if item.get("platform") and item["platform"] != ("xhs" if args.source == "xhs" else "douyin")
+    ]
     if mismatched:
-        raise ValueError(f"collector returned items outside requested source: {args.source}")
+        raise ValueError(f"collector returned items outside requested platform: {args.source}")
     raw_items = _apply_stages_skipping_promoted(list(raw_items), config)
     raw_items = _apply_screen_read(raw_items, config)
     raw_items = _restore_saved_screen_text(raw_items, config)

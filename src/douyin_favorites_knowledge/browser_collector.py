@@ -52,7 +52,12 @@ def register_browser_profile(profile_dir: Path) -> Any:
     )
 
 
-def _source_item(raw: dict[str, Any], observed_at: str, source: str = "collection") -> dict[str, Any] | None:
+def _source_item(
+    raw: dict[str, Any],
+    observed_at: str,
+    source: str = "collection",
+    source_name: str = "",
+) -> dict[str, Any] | None:
     aweme_id = str(raw.get("aweme_id") or "").strip()
     if not AWEME_ID.fullmatch(aweme_id):
         return None
@@ -60,6 +65,9 @@ def _source_item(raw: dict[str, Any], observed_at: str, source: str = "collectio
     title = description.splitlines()[0].strip() if description else ""
     if not title:
         title = f"Douyin favorite {aweme_id}"
+    # source 字段存可读来源（收藏夹名 / \"喜欢\"），platform 才是平台身份。
+    # source_name 为空时回退到采集模式 token（老行为），保证独立调用不破坏。
+    readable_source = source_name.strip() or ("喜欢" if source == "like" else "收藏")
     item = {
         "aweme_id": aweme_id,
         "title": title,
@@ -69,7 +77,8 @@ def _source_item(raw: dict[str, Any], observed_at: str, source: str = "collectio
         "transcript_source": "none",
         "transcript_status": "not_requested",
         "observed_at": observed_at,
-        "source": source,
+        "platform": "douyin",
+        "source": readable_source,
         "play_url": str(raw.get("play_url") or "").strip(),
         "image_urls": [str(url).strip() for url in (raw.get("image_urls") or []) if str(url).strip()][:3],
         "cover_url": str(raw.get("cover_url") or "").strip(),
@@ -474,6 +483,7 @@ async def _collect(
     channel: str | None,
     source: str = "collection",
     folder_id: str | None = None,
+    folder_names: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     collector = BrowserCollector(channel=channel, source=source, folder_id=folder_id)
     await collector.open(headless=not headed)
@@ -507,7 +517,8 @@ async def _collect(
             for raw in items:
                 if not isinstance(raw, dict):
                     continue
-                item = _source_item(raw, observed_at, source)
+                readable = (folder_names or {}).get(str(folder_id or ""), "") if source == "collection" else ""
+                item = _source_item(raw, observed_at, source, source_name=readable)
                 if item is not None:
                     collected[item["aweme_id"]] = item
                     if len(collected) >= max_items:
@@ -537,6 +548,7 @@ def collect_browser_favorites(
     source: str = "collection",
     folder_id: str | None = None,
     folder_ids: list[str] | None = None,
+    folder_names: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     if max_items < 1 or max_items > 10_000:
         raise ValueError("max_items must be between 1 and 10000")
@@ -561,6 +573,7 @@ def collect_browser_favorites(
                     channel=channel,
                     source=source,
                     folder_id=fid,
+                    folder_names=folder_names,
                 )
             ):
                 merged[item["aweme_id"]] = item

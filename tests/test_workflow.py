@@ -283,7 +283,7 @@ class WorkflowTests(unittest.TestCase):
         with sqlite3.connect(self.ledger) as connection:
             connection.execute(
                 "update promotions set content_sha256 = ? where aweme_id = ?",
-                (legacy, f"{stored['source']}:{stored['aweme_id']}"),
+                (legacy, f"douyin:{stored['aweme_id']}"),
             )
         payload = json.loads(FIXTURE.read_text(encoding="utf-8"))
         payload["items"][0]["observed_at"] = "2026-08-01T00:00:00+00:00"
@@ -304,7 +304,7 @@ class WorkflowTests(unittest.TestCase):
         with sqlite3.connect(self.ledger) as connection:
             row = connection.execute(
                 "select content_sha256 from promotions where aweme_id = ?",
-                (f"{stored['source']}:{stored['aweme_id']}",),
+                (f"douyin:{stored['aweme_id']}",),
             ).fetchone()
         self.assertEqual(row[0], stored["content_sha256"])
 
@@ -323,14 +323,14 @@ class WorkflowTests(unittest.TestCase):
         with sqlite3.connect(self.ledger) as connection:
             connection.execute(
                 "update promotions set content_sha256 = ? where aweme_id = ?",
-                (legacy, f"{stored['source']}:{stored['aweme_id']}"),
+                (legacy, f"douyin:{stored['aweme_id']}"),
             )
         repeat = self.scan(source)
         self.assertEqual(repeat.returncode, 0, repeat.stderr)
         with sqlite3.connect(self.ledger) as connection:
             row = connection.execute(
                 "select content_sha256 from promotions where aweme_id = ?",
-                (f"{stored['source']}:{stored['aweme_id']}",),
+                (f"douyin:{stored['aweme_id']}",),
             ).fetchone()
         self.assertEqual(row[0], stored["content_sha256"])
 
@@ -344,7 +344,7 @@ class WorkflowTests(unittest.TestCase):
         with sqlite3.connect(self.ledger) as connection:
             connection.execute(
                 "update promotions set content_sha256 = ? where aweme_id = ?",
-                (legacy, f"{stored['source']}:{stored['aweme_id']}"),
+                (legacy, f"douyin:{stored['aweme_id']}"),
             )
         dry = cli(
             self.config,
@@ -359,7 +359,7 @@ class WorkflowTests(unittest.TestCase):
         with sqlite3.connect(self.ledger) as connection:
             row = connection.execute(
                 "select content_sha256 from promotions where aweme_id = ?",
-                (f"{stored['source']}:{stored['aweme_id']}",),
+                (f"douyin:{stored['aweme_id']}",),
             ).fetchone()
         self.assertEqual(row[0], legacy)
 
@@ -374,7 +374,7 @@ class WorkflowTests(unittest.TestCase):
         with sqlite3.connect(self.ledger) as connection:
             connection.execute(
                 "update promotions set content_sha256 = ? where aweme_id = ?",
-                (legacy, f"{stored['source']}:{stored['aweme_id']}"),
+                (legacy, f"douyin:{stored['aweme_id']}"),
             )
         original["items"][0]["transcript"] += " changed"
         changed = self.root / "legacy-changed.json"
@@ -385,7 +385,7 @@ class WorkflowTests(unittest.TestCase):
         with sqlite3.connect(self.ledger) as connection:
             row = connection.execute(
                 "select content_sha256 from promotions where aweme_id = ?",
-                (f"{stored['source']}:{stored['aweme_id']}",),
+                (f"douyin:{stored['aweme_id']}",),
             ).fetchone()
         self.assertEqual(row[0], legacy)
 
@@ -399,14 +399,14 @@ class WorkflowTests(unittest.TestCase):
         with sqlite3.connect(self.ledger) as connection:
             connection.execute(
                 "update promotions set content_sha256 = ? where aweme_id = ?",
-                (legacy, f"{stored['source']}:{stored['aweme_id']}"),
+                (legacy, f"douyin:{stored['aweme_id']}"),
             )
         again = cli(self.config, "promote", "--review", str(self.review), "--approval", str(self.approval))
         self.assertEqual(again.returncode, 0, again.stderr)
         with sqlite3.connect(self.ledger) as connection:
             row = connection.execute(
                 "select content_sha256 from promotions where aweme_id = ?",
-                (f"{stored['source']}:{stored['aweme_id']}",),
+                (f"douyin:{stored['aweme_id']}",),
             ).fetchone()
         self.assertEqual(row[0], stored["content_sha256"])
 
@@ -1204,7 +1204,7 @@ class WorkflowTests(unittest.TestCase):
         payload["drift_policy"] = policy
         self.config.write_text(json.dumps(payload), encoding="utf-8")
 
-    def _note_text(self, aweme_id: str, source: str = "import") -> str:
+    def _note_text(self, aweme_id: str, source: str = "douyin") -> str:
         with sqlite3.connect(self.ledger) as connection:
             row = connection.execute(
                 "select note_name from promotions where aweme_id = ?",
@@ -1213,7 +1213,7 @@ class WorkflowTests(unittest.TestCase):
         name = row[0] if row and row[0] else f"{source}-{aweme_id}.md"
         return (self.knowledge / name).read_text(encoding="utf-8")
 
-    def _note_exists(self, aweme_id: str, source: str = "import") -> bool:
+    def _note_exists(self, aweme_id: str, source: str = "douyin") -> bool:
         with sqlite3.connect(self.ledger) as connection:
             row = connection.execute(
                 "select note_name from promotions where aweme_id = ?",
@@ -1223,7 +1223,7 @@ class WorkflowTests(unittest.TestCase):
             return False
         return (self.knowledge / row[0]).exists()
 
-    def _ledger_hash(self, aweme_id: str, source: str = "import") -> str:
+    def _ledger_hash(self, aweme_id: str, source: str = "douyin") -> str:
         with sqlite3.connect(self.ledger) as connection:
             row = connection.execute(
                 "select content_sha256 from promotions where aweme_id = ?",
@@ -1401,7 +1401,7 @@ class WorkflowTests(unittest.TestCase):
         with sqlite3.connect(self.ledger) as connection:
             connection.execute(
                 "update promotions set content_sha256 = ? where aweme_id = ?",
-                (legacy, f"import:{stored['aweme_id']}"),
+                (legacy, f"douyin:{stored['aweme_id']}"),
             )
         listed, payload, stderr = self._sync_items(self._fixture_items(), "--list-drift")
         self.assertEqual(listed, 0, stderr)
@@ -1472,7 +1472,7 @@ class WorkflowTests(unittest.TestCase):
         with sqlite3.connect(self.ledger) as connection:
             connection.execute(
                 "update promotions set content_sha256 = ? where aweme_id = ?",
-                (legacy, f"import:{stored['aweme_id']}"),
+                (legacy, f"douyin:{stored['aweme_id']}"),
             )
         items[0]["author"] = "妙妙屋（AI 拾宝中）"
         manual = build_review(load_config(self.config), items, "fixture")

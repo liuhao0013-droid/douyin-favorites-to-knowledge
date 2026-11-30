@@ -85,7 +85,7 @@ class BrowserCollectorTests(unittest.TestCase):
         )
         self.assertEqual(
             set(item),
-            {"aweme_id", "title", "author", "description", "transcript", "transcript_source", "transcript_status", "observed_at", "source", "play_url", "image_urls", "cover_url"},
+            {"aweme_id", "title", "author", "description", "transcript", "transcript_source", "transcript_status", "observed_at", "platform", "source", "play_url", "image_urls", "cover_url"},
         )
         self.assertNotIn("must-not-leak", str(item))
 

@@ -2,7 +2,7 @@ import re
 import unittest
 from pathlib import Path
 
-from douyin_favorites_knowledge.workflow import normalize_item, AWEME_ID, SOURCES
+from douyin_favorites_knowledge.workflow import normalize_item, AWEME_ID, PLATFORMS
 
 
 class XhsIntegrationTests(unittest.TestCase):
@@ -12,7 +12,7 @@ class XhsIntegrationTests(unittest.TestCase):
         self.assertFalse(AWEME_ID.fullmatch("bad"))
 
     def test_xhs_source_registered(self):
-        self.assertIn("xhs", SOURCES)
+        self.assertIn("xhs", PLATFORMS)
 
     def test_xhs_source_url(self):
         item = {
@@ -23,14 +23,16 @@ class XhsIntegrationTests(unittest.TestCase):
             "transcript_source": "siliconflow_sensevoice",
             "transcript_status": "success",
             "observed_at": "2026-11-30T00:00:00+00:00",
-            "source": "xhs",
+            "platform": "xhs",
+            "source": "同步",
         }
         normalized = normalize_item(dict(item))
         self.assertEqual(
             normalized["source_url"],
             "https://www.xiaohongshu.com/explore/abcdef0123456789abcdef01",
         )
-        self.assertEqual(normalized["source"], "xhs")
+        self.assertEqual(normalized["source"], "同步")
+        self.assertEqual(normalized["platform"], "xhs")
         self.assertIn("## 摘要" , normalized["note"]) if False else None
         self.assertTrue(normalized["note"].startswith("---"))
 

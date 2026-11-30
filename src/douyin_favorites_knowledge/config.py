@@ -49,6 +49,9 @@ class Config:
     # Selected Douyin folders for first-login guided sync (folder_ids only;
     # names/folder_ids are personal data and never live in source code).
     sync_folders: tuple[str, ...] = ()
+    # Human-readable folder names keyed by folder_id. Used as the note's
+    # ``source`` field. Personal data, lives only in the local config.
+    sync_folder_names: dict[str, str] | None = None
 
     def enrichment_stages(self) -> tuple[StageConfig, ...]:
         return tuple(stage for stage in (self.transcription, self.analysis) if stage.enabled)
@@ -150,7 +153,7 @@ def load_config(path: Path) -> Config:
     if isinstance(version, bool) or not isinstance(version, int) or version not in {1, 2}:
         raise ValueError("config schema_version must be 1 or 2")
     assert_safe_value(raw, "config")
-    allowed = {"schema_version", "knowledge_dir", "ledger_path", "drift_policy", "sync_folders"}
+    allowed = {"schema_version", "knowledge_dir", "ledger_path", "drift_policy", "sync_folders", "sync_folder_names"}
     if version == 2:
         allowed.update({"mode", "transcription", "analysis", "notification"})
     unknown = set(raw) - allowed
@@ -183,6 +186,12 @@ def load_config(path: Path) -> Config:
     ):
         raise ValueError("config sync_folders must be a list of folder_id strings")
     sync_folders = tuple(dict.fromkeys(fid.strip() for fid in sync_folders_raw))
+    names_raw = raw.get("sync_folder_names", {})
+    if not isinstance(names_raw, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in names_raw.items()
+    ):
+        raise ValueError("config sync_folder_names must be an object of string values")
+    sync_folder_names = dict(names_raw)
     stages = {
         name: _stage_config(raw if version == 2 else {}, name)
         for name in STAGE_PROVIDERS
@@ -199,4 +208,5 @@ def load_config(path: Path) -> Config:
         raw=dict(raw),
         drift_policy=drift_policy,
         sync_folders=sync_folders,
+        sync_folder_names=sync_folder_names,
     )

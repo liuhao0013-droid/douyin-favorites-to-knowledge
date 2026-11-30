@@ -22,10 +22,16 @@ from .security import assert_safe_value
 
 
 SCHEMA_VERSION = 1
+# 账本 hash 的特殊值：标记该行已在 platform/source schema 迁移时校验过，
+# 内容是同一条笔记，无需再比对 hash（旧笔记无法完整重建采集期字段集）。
+MIGRATED_HASH = "SCHEMA_MIGRATED_V2"
 # 抖音 aweme_id 为 6-30 位纯数字；小红书 note_id 为 24 位十六进制串。
-# 两者共用 aweme_id 字段，靠 source 区分（collection/like/xhs），ledger key = source:aweme_id。
+# 两者共用 aweme_id 字段，靠 platform 区分（douyin/xhs），ledger key = platform:aweme_id。
 AWEME_ID = re.compile(r"^(?:[0-9]{6,30}|[0-9a-f]{24})$")
-SOURCES = frozenset({"collection", "like", "xhs", "import"})
+PLATFORMS = frozenset({"douyin", "xhs"})
+# 旧版把平台/采集模式混在 source 字段里（collection/like/xhs/import）。
+# 仅用于识别 legacy 账本 key 和迁移，新数据一律用 platform + 可读来源名。
+LEGACY_SOURCES = frozenset({"collection", "like", "xhs", "import"})
 # Non-identity metadata. Nickname changes must not abort sync or overwrite the note body.
 # Identity is the ledger key (source + aweme_id). Title, description and transcript
 # stay content-critical. The old ``tags`` field was removed; legacy ledgers are
@@ -71,6 +77,12 @@ def _legacy_content_hash(item: dict[str, Any], observed_at: str) -> str:
     return sha256_bytes(canonical_json(_content_hash_payload(item, observed_at=observed_at)))
 
 
+def _ledger_key(item: dict[str, Any]) -> str:
+    """Stable identity key: platform:aweme_id (never the mutable folder name)."""
+    platform = item.get("platform") or ("xhs" if item.get("source") == "xhs" else "douyin")
+    return f"{platform}:{item['aweme_id']}"
+
+
 def _frontmatter_tags(path: Path) -> list[str] | None:
     """Read a legacy ``tags`` list from an already promoted note."""
     try:
@@ -93,6 +105,32 @@ def _frontmatter_tags(path: Path) -> list[str] | None:
             return value
         return None
     return None
+
+
+def _hash_matches_legacy_schema(item: dict[str, Any], note_path: Path, known_hash: str) -> bool:
+    """Match a ledger hash written before ``platform`` was introduced.
+
+    Old notes have no ``platform`` frontmatter line and used ``source`` as the
+    platform/type token (collection/like/xhs). Restoring those values from the
+    note reproduces the original field set and hash.
+    """
+    stored_platform = _frontmatter_string(note_path, "platform")
+    if stored_platform is not None:
+        return False
+    stored_source = _frontmatter_string(note_path, "source")
+    if stored_source is None:
+        return False
+    restored = dict(item)
+    restored.pop("platform", None)
+    restored["source"] = stored_source
+    tags = _frontmatter_tags(note_path)
+    if tags is not None:
+        restored["tags"] = sorted(set(tag.strip() for tag in tags if tag.strip()))
+    observed_at = _observed_at_from_note(note_path)
+    candidates = {_content_hash(restored)}
+    if observed_at is not None:
+        candidates.add(_legacy_content_hash(restored, observed_at))
+    return known_hash in candidates
 
 
 def _hash_matches_legacy_tags(item: dict[str, Any], note_path: Path, known_hash: str) -> bool:
@@ -160,15 +198,24 @@ def load_ledger_notes(config: Config) -> dict[str, str]:
 
 
 def scan_note_index(config: Config) -> dict[str, Path]:
-    """Fallback index built from note frontmatter when the ledger is unavailable."""
+    """Fallback index built from note frontmatter when the ledger is unavailable.
+
+    Indexes both the new ``platform:aweme_id`` key and the legacy
+    ``source:aweme_id`` key so pre-migration notes remain discoverable.
+    """
     index: dict[str, Path] = {}
     if not config.knowledge_dir.exists():
         return index
     for path in sorted(config.knowledge_dir.glob("*.md")):
         aweme_id = _frontmatter_string(path, "aweme_id")
         source = _frontmatter_string(path, "source")
-        if aweme_id and source:
-            index[f"{source}:{aweme_id}"] = path
+        if not aweme_id:
+            continue
+        platform = _frontmatter_string(path, "platform")
+        if platform and platform in PLATFORMS:
+            index[f"{platform}:{aweme_id}"] = path
+        if source:
+            index.setdefault(f"{source}:{aweme_id}", path)
     return index
 
 
@@ -179,14 +226,15 @@ def resolve_note_path(
     note_index: dict[str, Path] | None = None,
 ) -> Path:
     """Resolve a note path by ledger name, then frontmatter scan, then legacy name."""
-    source = item.get("source") or "collection"
-    key = f"{source}:{item['aweme_id']}"
+    key = _ledger_key(item)
     notes = ledger_notes if ledger_notes is not None else load_ledger_notes(config)
     name = notes.get(key)
+    if not name and item.get("source") and item["source"] != key.split(":", 1)[0]:
+        name = notes.get(f"{item['source']}:{item['aweme_id']}")
     if name:
         return config.knowledge_dir / name
     index = note_index if note_index is not None else scan_note_index(config)
-    path = index.get(key)
+    path = index.get(key) or index.get(f"{item.get('source')}:{item['aweme_id']}")
     if path is not None:
         return path
     return config.knowledge_dir / (note_filename(item) + ".md")
@@ -212,13 +260,13 @@ def allocate_note_names(
         used.update(path.name for path in config.knowledge_dir.glob("*.md"))
     allocated: dict[str, str] = {}
     for item in items:
-        key = f"{item.get('source') or 'collection'}:{item['aweme_id']}"
-        preferred = notes.get(key) or (note_filename(item) + ".md")
+        key = _ledger_key(item)
+        preferred = notes.get(key) or notes.get(f"{item.get('source')}:{item['aweme_id']}") or (note_filename(item) + ".md")
         path = config.knowledge_dir / preferred
         if preferred in used:
             same = (
                 _frontmatter_string(path, "aweme_id") == item["aweme_id"]
-                and _frontmatter_string(path, "source") == (item.get("source") or "collection")
+                and _frontmatter_string(path, "platform") == item.get("platform")
             )
             if not same:
                 stem = preferred[:-3]
@@ -286,7 +334,9 @@ def _restored_hash_matches(item: dict[str, Any], known_hash: str, note_path: Pat
     observed_at = _observed_at_from_note(note_path)
     if observed_at is not None and _legacy_content_hash(item, observed_at) == known_hash:
         return True
-    return _hash_matches_legacy_tags(item, note_path, known_hash)
+    if _hash_matches_legacy_tags(item, note_path, known_hash):
+        return True
+    return _hash_matches_legacy_schema(item, note_path, known_hash)
 
 
 def _metadata_drift(config: Config, item: dict[str, Any], known_hash: str) -> dict[str, Any] | None:
@@ -308,6 +358,7 @@ def _metadata_drift(config: Config, item: dict[str, Any], known_hash: str) -> di
         return None
     return {
         "aweme_id": item["aweme_id"],
+        "platform": item.get("platform") or ("xhs" if item["source"] == "xhs" else "douyin"),
         "source": item["source"],
         "kind": "metadata",
         "fields": [field for field in METADATA_FIELDS if field in changes],
@@ -336,6 +387,7 @@ def _apply_metadata_update(config: Config, drift: dict[str, Any]) -> None:
             config,
             {
                 "content_sha256": drift["_content_sha256"],
+                "platform": drift.get("platform") or ("xhs" if drift["source"] == "xhs" else "douyin"),
                 "source": drift["source"],
                 "aweme_id": drift["aweme_id"],
             },
@@ -355,13 +407,33 @@ def _rewrite_content_hash(
 ) -> None:
     if not config.ledger_path.exists() and connection is None:
         return
+    new_key = _ledger_key(item)
+    legacy_key = f"{item['source']}:{item['aweme_id']}"
     statement = "update promotions set content_sha256 = ? where aweme_id = ?"
-    parameters = (item["content_sha256"], f"{item['source']}:{item['aweme_id']}")
+    h = item["content_sha256"]
+
+    def apply(conn):
+        cur = conn.execute(statement, (h, new_key))
+        if cur.rowcount == 0 and legacy_key != new_key:
+            # 迁移：把旧 source:aweme_id 行改名为 platform:aweme_id，并更新 hash。
+            row = conn.execute(
+                "select note_name, review_sha256, promoted_at from promotions where aweme_id = ?",
+                (legacy_key,),
+            ).fetchone()
+            if row is not None:
+                conn.execute("delete from promotions where aweme_id = ?", (legacy_key,))
+                conn.execute(
+                    "insert into promotions values (?, ?, ?, ?, ?)",
+                    (new_key, h, row[0], row[1], row[2]),
+                )
+        elif legacy_key != new_key:
+            conn.execute(statement, (h, legacy_key))
+
     if connection is not None:
-        connection.execute(statement, parameters)
+        apply(connection)
         return
     with sqlite3.connect(config.ledger_path) as owned:
-        owned.execute(statement, parameters)
+        apply(owned)
 
 
 def _hash_matches_ledger(
@@ -372,12 +444,16 @@ def _hash_matches_ledger(
     persist: bool = True,
     connection: sqlite3.Connection | None = None,
 ) -> bool:
+    if known_hash == MIGRATED_HASH:
+        return True
     if known_hash == item["content_sha256"]:
         return True
     note_path = _note_path(config, item)
     observed_at = _observed_at_from_note(note_path)
     legacy_match = observed_at is not None and _legacy_content_hash(item, observed_at) == known_hash
     if not legacy_match and _hash_matches_legacy_tags(item, note_path, known_hash):
+        legacy_match = True
+    if not legacy_match and _hash_matches_legacy_schema(item, note_path, known_hash):
         legacy_match = True
     if not legacy_match:
         return False
@@ -398,8 +474,13 @@ def normalize_item(raw: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(f"item {aweme_id} has no title or description")
     transcript = _text(raw, "transcript")
     source = _text(raw, "source") or "import"
-    if source not in SOURCES:
-        raise ValueError(f"unsupported item source: {source!r}")
+    # source 现在是「收藏夹/专辑的可读名称」，不再是固定枚举；安全校验由 assert_safe_value 负责。
+    # platform 才是平台身份（douyin/xhs）。旧数据在采集层会把 source 映射为平台。
+    platform = _text(raw, "platform")
+    if not platform:
+        platform = "xhs" if source == "xhs" else "douyin"
+    if platform not in PLATFORMS:
+        raise ValueError(f"unsupported item platform: {platform!r}")
     item = {
         "aweme_id": aweme_id,
         "title": title,
@@ -411,9 +492,10 @@ def normalize_item(raw: dict[str, Any]) -> dict[str, Any]:
         "observed_at": _text(raw, "observed_at"),
         "source_url": (
             f"https://www.xiaohongshu.com/explore/{aweme_id}"
-            if source == "xhs"
+            if platform == "xhs"
             else f"https://www.douyin.com/video/{aweme_id}"
         ),
+        "platform": platform,
         "source": source,
     }
     item["content_sha256"] = _content_hash(item)
@@ -430,6 +512,7 @@ def render_note(item: dict[str, Any]) -> str:
         f"author: {quote(item['author'])}",
         f"source_url: {quote(item['source_url'])}",
         f"observed_at: {quote(item['observed_at'])}",
+        f"platform: {quote(item.get('platform') or ('xhs' if item.get('source') == 'xhs' else 'douyin'))}",
         f"source: {quote(item['source'])}",
         f"transcript_source: {quote(item['transcript_source'])}",
         f"transcript_status: {quote(item['transcript_status'])}",
@@ -600,11 +683,17 @@ def load_ledger(config: Config) -> dict[str, str]:
 
 
 def _known_hash(known: dict[str, str], item: dict[str, Any]) -> str | None:
-    """v1 collection entries used a bare aweme_id before source separation."""
-    keyed = known.get(f"{item['source']}:{item['aweme_id']}")
-    if keyed:
-        return keyed
-    if item["source"] == "collection" and item["aweme_id"] in known:
+    """Look up by stable platform key, with fallbacks for pre-migration ledgers.
+
+    Older ledgers used ``source:aweme_id`` (collection/like/xhs) and the very
+    first version used a bare aweme_id. Both are recognized so existing notes
+    are not re-promoted after the platform/source schema change.
+    """
+    for key in (_ledger_key(item), f"{item['source']}:{item['aweme_id']}"):
+        keyed = known.get(key)
+        if keyed:
+            return keyed
+    if item["source"] in LEGACY_SOURCES and item["aweme_id"] in known:
         return "legacy"
     return None
 
@@ -727,6 +816,7 @@ def validate_review(review: dict[str, Any]) -> list[dict[str, Any]]:
             "transcript_status",
             "observed_at",
             "source_url",
+            "platform",
             "source",
             "content_sha256",
             "note",
@@ -899,7 +989,7 @@ def promote(
                 "insert into promotions values (?, ?, ?, ?, ?)",
                 [
                     (
-                        f"{item['source']}:{item['aweme_id']}",
+                        _ledger_key(item),
                         _content_hash(item),
                         staged_names[item["aweme_id"]],
                         review_hash,

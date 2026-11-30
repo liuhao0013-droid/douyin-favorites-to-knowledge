@@ -12,10 +12,19 @@
 | `src/douyin_favorites_knowledge/config.py` | Config 新增 `sync_folders: tuple[str, ...]`（选中的 folder_id，仅存本机配置）；`load_config` 允许并校验该字段 |
 | `src/douyin_favorites_knowledge/summary_provider.py` | **新增**：OpenAI 兼容接口的摘要生成器（`analyze-auto` 用），走 `/v1/chat/completions`，默认硅基流动免费模型 |
 | `src/douyin_favorites_knowledge/xhs_collector.py` | **新增**：小红书收藏专辑采集器（独立 profile / 登录态）；`list_boards()` 扫描专辑、`board_notes()` 从 DOM 抓带 token 的笔记链接、`note_detail()` 抽正文与视频流。专辑名不写死 |
-| `src/douyin_favorites_knowledge/workflow.py` | `AWEME_ID` 正则兼容小红书 24 位十六进制 note_id；`SOURCES` 新增 `xhs`；`source_url` 按平台生成（`xiaohongshu.com/explore/`） |
-| `src/douyin_favorites_knowledge/config.py` / `cli.py` | 新增 `default_xhs_config_path()`（独立配置）；新增 `xhs-setup`/`xhs-login`/`xhs-list-boards`/`xhs-setup-boards`/`xhs-sync` 命令，复用同一套入库/摘要流程 |
+| `src/douyin_favorites_knowledge/workflow.py` | `AWEME_ID` 正则兼容小红书 24 位十六进制 note_id；新增 `platform`（douyin/xhs）字段，`source` 改为收藏夹/专辑的可读名称；账本 key 改为 `platform:aweme_id`；`source_url` 按 platform 生成（`xiaohongshu.com/explore/`） |
+| `src/douyin_favorites_knowledge/config.py` / `cli.py` | 新增 `default_xhs_config_path()`（独立配置）；新增 `xhs-setup`/`xhs-login`/`xhs-list-boards`/`xhs-setup-boards`/`xhs-sync` 命令，复用同一套入库/摘要流程；配置新增 `sync_folder_names`（folder_id→名称，用于 source 字段） |
 
-账本与防重逻辑不变（key 仍为 `source:aweme_id`；hash 语义未动）。小红书用独立账本与目录，与抖音互不干扰。
+### 字段语义与账本 key
+
+笔记 frontmatter 有两个来源字段，**不要混用**：
+
+| 字段 | 取值 | 说明 |
+|---|---|---|
+| `platform` | `douyin` / `xhs` | 平台身份，**参与账本 key**，稳定不变 |
+| `source` | 收藏夹/专辑的可读名称（如「同步」「技能」） | 展示用，**不进账本 key**，收藏夹改名不会导致重复同步 |
+
+账本 key = `platform:aweme_id`。旧版把平台/采集模式混在 `source`（collection/like/xhs）里，key 为 `source:aweme_id`；升级后保留旧 key 与 `SCHEMA_MIGRATED_V2` 标记兼容，首次同步自动识别为已入库，不会重复写入。小红书笔记的 `author` 从详情页 `.username` 抽取。小红书用独立账本与目录，与抖音互不干扰。
 
 ## 小红书收藏专辑同步
 
@@ -72,8 +81,8 @@ douyin-favorites-knowledge promote --review review.json --approval approval.json
 
 格式：`YYYY-MM-DD_作者_标题.md`（时间取 `observed_at` 采集日期；作者为空省略；标题清洗非法字符、换行折叠、截 60 字；重名加 `-2`）。**aweme_id 不进文件名**，寻址走两条：
 
-1. 账本 `promotions.note_name` 按 `source:aweme_id` 查落盘名（主路径，标题改了也不改名）；
-2. 账本丢失时扫 `knowledge_dir/*.md` 读 frontmatter 的 `aweme_id/source` 建兜底索引。
+1. 账本 `promotions.note_name` 按 `platform:aweme_id` 查落盘名（主路径，标题改了也不改名）；
+2. 账本丢失时扫 `knowledge_dir/*.md` 读 frontmatter 的 `aweme_id/platform`（及旧 `source`）建兜底索引。
 
 已有旧命名笔记可迁移：重命名 + 账本 `note_name` 更新，**hash 不重算**（文件名不进 hash）。迁移前建议备份账本 `ledger.sqlite3`。
 
@@ -138,7 +147,7 @@ douyin-favorites-knowledge analyze-auto --aweme-id <ID> --force --dry-run
 
 ### 反复同步报 `promoted item changed` 的根因
 
-`play_url`/`play_urls`（CDN 临时地址）**不进 hash**——`workflow.py::normalize_item` 是白名单构造，该字段在入库前就被丢弃。真正导致 hash 变化的是**转录结果非确定性**：语音识别模型对同一段音频两次输出可能不同（个别字词和字数差异），从而让 hash 不一致。本 fork 用 B 方案修复：`cli.py` 的 `_saved_voice_transcript_fields()` 与 `_apply_stages_skipping_promoted()` 在采集后按 `source:aweme_id` 查账本，**已入库条目从已存笔记回填 transcript/transcript_source/transcript_status，不再调转录 API**；只有新条目才转录。回填只动转录三字段，标题/描述/作者保持采集值——描述真变时拒绝回填，drift 检测仍生效。
+`play_url`/`play_urls`（CDN 临时地址）**不进 hash**——`workflow.py::normalize_item` 是白名单构造，该字段在入库前就被丢弃。真正导致 hash 变化的是**转录结果非确定性**：语音识别模型对同一段音频两次输出可能不同（个别字词和字数差异），从而让 hash 不一致。本 fork 用 B 方案修复：`cli.py` 的 `_saved_voice_transcript_fields()` 与 `_apply_stages_skipping_promoted()` 在采集后按 `platform:aweme_id` 查账本（兼容旧 `source:aweme_id`），**已入库条目从已存笔记回填 transcript/transcript_source/transcript_status，不再调转录 API**；只有新条目才转录。回填只动转录三字段，标题/描述/作者保持采集值——描述真变时拒绝回填，drift 检测仍生效。
 
 ## 测试
 

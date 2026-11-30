@@ -271,9 +271,11 @@ class XhsCollector:
                         }
                     } catch (e) {}
                 }
+                const authorEl = q('.author-wrapper .username') || q('.username') || q('.author-container .name');
                 return {
                     title: titleEl ? (titleEl.textContent || '').trim() : '',
                     desc: descEl ? (descEl.innerText || '').trim() : '',
+                    author: authorEl ? (authorEl.innerText || authorEl.textContent || '').trim() : '',
                     play_url: masterUrl,
                 };
             }""",
@@ -325,11 +327,18 @@ async def _collect(headless: bool, channel: str | None, board_ids: list[str]) ->
         if not uid or guest:
             raise ValueError("小红书未登录或仍是游客态，请先运行 xhs-login")
         observed = _observed_at()
+        # 专辑名做可读来源（source 字段），不写死任何名字；拿不到时回退 board_id。
+        try:
+            boards = await collector.list_boards()
+        except Exception:
+            boards = []
+        board_names = {str(b.get("board_id") or ""): str(b.get("name") or "") for b in boards}
         collected: dict[str, dict[str, Any]] = {}
         for board_id in board_ids:
             notes = await collector.board_notes(board_id)
             if not notes:
                 continue
+            source_name = board_names.get(board_id) or board_id
             for note in notes:
                 nid = note["note_id"]
                 if nid in collected:
@@ -340,13 +349,14 @@ async def _collect(headless: bool, channel: str | None, board_ids: list[str]) ->
                 item = {
                     "aweme_id": nid,
                     "title": title.splitlines()[0].strip() if title.strip() else desc.splitlines()[0].strip() if desc.strip() else f"XHS note {nid}",
-                    "author": "",
+                    "author": str(detail.get("author") or "").strip(),
                     "description": desc,
                     "transcript": "",
                     "transcript_source": "none",
                     "transcript_status": "not_requested",
                     "observed_at": observed,
-                    "source": "xhs",
+                    "platform": "xhs",
+                    "source": source_name,
                     "play_url": detail.get("play_url") or "",
                     "media_kind": note.get("media_kind") or "video",
                 }
