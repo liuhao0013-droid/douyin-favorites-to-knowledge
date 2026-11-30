@@ -14,7 +14,8 @@ from .adapters import load_adapter
 from .bailian import check_environment as check_bailian_environment
 from .bailian import transcribe as transcribe_with_bailian
 from .browser_collector import browser_status, collect_browser_favorites, list_douyin_folders, login_browser, logout_browser
-from .config import Config, StageConfig, default_config_path, load_config
+from .xhs_collector import xhs_collect_boards, xhs_list_boards, xhs_login
+from .config import Config, StageConfig, default_config_path, default_xhs_config_path, load_config
 from .local_whisper import check_environment as check_local_whisper_environment
 from .knowledge_setup import initialize_obsidian, write_feishu_fields_template
 from .local_whisper import transcribe as transcribe_with_local_whisper
@@ -180,6 +181,32 @@ def parser() -> argparse.ArgumentParser:
         "--force", action="store_true", help="连已有摘要的笔记也重新生成"
     )
     analyze_auto.add_argument("--dry-run", action="store_true", help="只生成预览，不写笔记")
+
+    # ---- 小红书收藏专辑同步（独立配置/账本/登录态；专辑名绝不写死）----
+    xhs_setup_cmd0 = commands.add_parser("xhs-setup", help="初始化小红书独立配置（目录+账本+转录）")
+    xhs_setup_cmd0.add_argument("--knowledge-dir", type=Path, help="小红书笔记目录；默认 ~/XHS Knowledge")
+    xhs_setup_cmd0.add_argument("--transcription", choices=("siliconflow", "none"), default="siliconflow")
+    xhs_setup_cmd0.add_argument("--force", action="store_true", help="覆盖已有小红书配置")
+
+    xhs_login_cmd = commands.add_parser("xhs-login", help="扫码登录小红书并保存独立会话")
+    xhs_login_cmd.add_argument("--timeout", type=int, default=300, help="等待登录的秒数")
+    xhs_login_cmd.add_argument("--browser-channel", help="Playwright 浏览器通道")
+
+    xhs_boards_cmd = commands.add_parser("xhs-list-boards", help="扫描当前账号全部收藏专辑（名字+条数+id）")
+    xhs_boards_cmd.add_argument("--headed", action="store_true", help="列出时保持浏览器可见")
+    xhs_boards_cmd.add_argument("--browser-channel", help="Playwright 浏览器通道")
+
+    xhs_setup_cmd = commands.add_parser("xhs-setup-boards", help="选择要同步的专辑并写入独立配置")
+    xhs_setup_cmd.add_argument("--select", help="要同步的 board_id，逗号分隔；不传则交互式选择")
+    xhs_setup_cmd.add_argument("--headed", action="store_true", help="列出时保持浏览器可见")
+    xhs_setup_cmd.add_argument("--browser-channel", help="Playwright 浏览器通道")
+
+    xhs_sync = commands.add_parser("xhs-sync", help="同步已勾选的小红书专辑到独立知识库目录")
+    _add_sync_arguments(xhs_sync)
+    xhs_sync.add_argument(
+        "--list-drift", action="store_true",
+        help="列出已入库条目的漂移，不写入知识库",
+    )
     return root
 
 
@@ -475,6 +502,149 @@ def _setup_folders(args: argparse.Namespace) -> int:
         if fid in by_id
     ]
     _print({"status": "ok", "selected_count": len(selected), "folders": selected})
+    return 0
+
+
+# ---- 小红书收藏专辑同步 ---------------------------------------------------
+def _xhs_config_path(args: argparse.Namespace) -> Path:
+    return (args.config or default_xhs_config_path()).expanduser().resolve()
+
+
+def _xhs_login(args: argparse.Namespace) -> int:
+    _print(xhs_login(timeout=args.timeout, channel=args.browser_channel))
+    return 0
+
+
+def _xhs_list_boards(args: argparse.Namespace) -> int:
+    boards = xhs_list_boards(headless=not args.headed, channel=args.browser_channel)
+    _print({"status": "ok", "count": len(boards), "boards": boards})
+    return 0
+
+
+def _xhs_setup_boards(args: argparse.Namespace) -> int:
+    config_path = _xhs_config_path(args)
+    boards = xhs_list_boards(headless=not args.headed, channel=args.browser_channel)
+    if not boards:
+        raise ValueError("没有找到任何收藏专辑；确认已登录小红书并建了专辑")
+    by_id = {b["board_id"]: b for b in boards}
+    if args.select:
+        chosen = [x.strip() for x in args.select.split(",") if x.strip()]
+        invalid = [x for x in chosen if x not in by_id]
+        if invalid:
+            raise ValueError(f"unknown board_id: {invalid}")
+    else:
+        _print({"status": "boards", "boards": boards})
+        print("输入要同步的专辑序号，逗号分隔（如 1,3）；输入 all 全选：", file=sys.stderr)
+        answer = input().strip()
+        if answer.lower() == "all":
+            chosen = [b["board_id"] for b in boards]
+        else:
+            try:
+                indexes = [int(x.strip()) for x in answer.split(",") if x.strip()]
+                chosen = [boards[i - 1]["board_id"] for i in indexes if 1 <= i <= len(boards)]
+            except ValueError as exc:
+                raise ValueError("无效的选择，请输入序号或 all") from exc
+    if not chosen:
+        raise ValueError("没有选择任何专辑")
+
+    if not config_path.exists():
+        raise ValueError(
+            "尚未完成小红书初始化，请先运行 xhs-setup --knowledge-dir <目录>"
+        )
+    config = load_config(config_path)
+    raw = dict(config.raw)
+    raw["sync_folders"] = list(dict.fromkeys(chosen))
+    _save_config(config_path, raw)
+    selected = [
+        {"board_id": bid, "name": by_id[bid]["name"], "note_count": by_id[bid]["note_count"]}
+        for bid in chosen
+        if bid in by_id
+    ]
+    _print({"status": "ok", "selected_count": len(selected), "boards": selected})
+    return 0
+
+
+def _xhs_setup(args: argparse.Namespace) -> int:
+    """Create the isolated xhs config (dir + ledger + transcription)."""
+    config_path = _xhs_config_path(args)
+    if config_path.exists() and not args.force:
+        config = load_config(config_path)
+        _print({"status": "ready", "config": str(config_path), "knowledge_dir": str(config.knowledge_dir)})
+        return 0
+    default_knowledge = Path.home() / "XHS Knowledge"
+    knowledge_dir = args.knowledge_dir or default_knowledge
+    transcription = getattr(args, "transcription", None) or "siliconflow"
+    atomic_write_json(config_path, _config_payload(config_path, knowledge_dir, transcription))
+    config = load_config(config_path)
+    _print({
+        "status": "ready",
+        "config": str(config_path),
+        "knowledge_dir": str(config.knowledge_dir),
+        "ledger_path": str(config.ledger_path),
+        "transcription": config.transcription.provider,
+    })
+    return 0
+
+
+def _xhs_sync(args: argparse.Namespace, config: Config) -> int:
+    board_ids = list(config.sync_folders)
+    if not board_ids:
+        raise ValueError("尚未选择要同步的专辑，请先运行 xhs-setup-boards")
+    raw_items = xhs_collect_boards(
+        board_ids, headed=args.headed, channel=args.browser_channel
+    )
+    raw_items = _apply_stages_skipping_promoted(list(raw_items), config)
+    report = _retryable_report(raw_items)
+    retryable_count = report["retryable_count"]
+    if config.transcription.enabled:
+        raw_items = [
+            item for item in raw_items
+            if item.get("transcript_status") not in
+            {"failed", "unavailable", "too_large", "budget_exceeded"}
+        ]
+    list_drift = bool(getattr(args, "list_drift", False))
+    manifest = build_review(
+        config, raw_items, "authorized_browser:xhs",
+        persist_migration=not args.dry_run and not list_drift,
+        apply_metadata_updates=(
+            not args.dry_run and not list_drift and config.drift_policy == "auto_update_metadata"
+        ),
+        list_drift=list_drift,
+    )
+    if list_drift:
+        _print({"status": "listed", "drift_count": len(manifest.get("drifts") or [])})
+        return 0
+    candidates = manifest["items"]
+    if not candidates:
+        _print({"status": "no_changes", **manifest["summary"]})
+        return 0
+    if args.dry_run:
+        preview = [
+            {"aweme_id": item["aweme_id"], "title": item["title"][:120]}
+            for item in candidates[:20]
+        ]
+        _print({"status": "dry_run", **manifest["summary"], "preview": preview})
+        return 0
+    runtime_dir = config.ledger_path.parent / "sync"
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+    review_path = runtime_dir / "review.json"
+    approval_path = runtime_dir / "approval.json"
+    atomic_write_json(review_path, manifest)
+    approval = build_approval(review_path, [item["aweme_id"] for item in candidates])
+    atomic_write_json(approval_path, approval)
+    result = promote(config, review_path, approval_path)
+    result["status"] = "committed"
+    if not args.no_summary:
+        result.update(_summarize_promoted(config, result["ids"]))
+    summary = {
+        "status": result["status"],
+        "promoted_count": result["promoted_count"],
+        "skipped_count": result["skipped_count"],
+        **{key: value for key, value in result.items() if key.startswith("summary_")},
+    }
+    if retryable_count:
+        summary["retryable_count"] = retryable_count
+    _print(summary)
     return 0
 
 
@@ -1195,6 +1365,21 @@ def main(argv: list[str] | None = None) -> int:
             folders = list_douyin_folders(headed=args.headed, channel=args.browser_channel)
             _print({"status": "ok", "count": len(folders), "folders": folders})
             return 0
+
+        # 小红书命令使用独立配置，先于抖音 config 检查分派。
+        if args.command == "xhs-setup":
+            return _xhs_setup(args)
+        if args.command == "xhs-login":
+            return _xhs_login(args)
+        if args.command == "xhs-list-boards":
+            return _xhs_list_boards(args)
+        if args.command == "xhs-setup-boards":
+            return _xhs_setup_boards(args)
+        if args.command == "xhs-sync":
+            xhs_cfg = _xhs_config_path(args)
+            if not xhs_cfg.exists():
+                raise ValueError("尚未完成小红书初始化，请先运行 xhs-setup")
+            return _xhs_sync(args, load_config(xhs_cfg))
 
         config_path = (args.config or default_config_path()).expanduser().resolve()
         if not config_path.exists():

@@ -1,6 +1,25 @@
 # 抖音收藏转本地知识库
 
-> **关于这个仓库**：本项目是基于 [tars1230/douyin-favorites-to-knowledge](https://github.com/tars1230/douyin-favorites-to-knowledge)（MIT License）修改的 fork，原 `LICENSE` 与版权声明完整保留。相比上游，本 fork 新增了**指定收藏夹同步**、**首次使用引导**、**可读笔记命名**、**摘要生成（三条入口）**等能力，详见 [FOLDER_SYNC.md](FOLDER_SYNC.md)。下方 README 为上游原文档；安装时请 clone **本仓库地址**以获取这些改造（文中出现的上游 clone 地址仅作示例）。本项目按现状提供，依赖的抖音私有接口可能随时变更。
+> **关于这个仓库**：本项目是基于 [tars1230/douyin-favorites-to-knowledge](https://github.com/tars1230/douyin-favorites-to-knowledge)（MIT License）修改的 fork，原 `LICENSE` 与版权声明完整保留。相比上游，本 fork 新增了**指定收藏夹同步**、**首次使用引导**、**可读笔记命名**、**摘要生成（三条入口）**、**小红书收藏专辑同步**等能力，详见 [FOLDER_SYNC.md](FOLDER_SYNC.md)。下方 README 为上游原文档；安装时请 clone **本仓库地址**以获取这些改造（文中出现的上游 clone 地址仅作示例）。本项目按现状提供，依赖的抖音/小红书私有接口可能随时变更。
+
+### 小红书收藏专辑同步（本 fork 新增）
+
+抖音之外，还可以把**小红书收藏专辑**里的笔记同步成本地 Markdown。两套数据完全隔离：独立配置（`%APPDATA%/xhs-favorites-to-knowledge`）、独立账本、独立浏览器登录态、独立笔记目录。**专辑名不写死**——先扫描列出你账号下所有专辑，再自己勾选要同步哪几个。
+
+```bash
+# 1. 初始化（指定小红书笔记目录）
+douyin-favorites-knowledge xhs-setup --knowledge-dir "./XHS Knowledge"
+# 2. 扫码登录小红书（独立 profile，只存本机）
+douyin-favorites-knowledge xhs-login
+# 3. 扫描全部收藏专辑（名字 + 条数 + id），确认要同步哪些
+douyin-favorites-knowledge xhs-list-boards
+# 4. 勾选专辑（--select 逗号分隔的 board_id；不带则交互式选择）
+douyin-favorites-knowledge xhs-setup-boards --select <board_id>
+# 5. 同步（采集 → 转录 → 入库 → 摘要写回；--dry-run 只看不写）
+douyin-favorites-knowledge xhs-sync
+```
+
+图文笔记跳过语音转录（只存正文），视频笔记走 SenseVoice 转录并生成摘要。小红书接口带动态签名，由页面自身 JS 生成，本项目只复用已登录会话读取，不逆向签名算法。登录态失效时重跑 `xhs-login` 即可。
 
 刷到有用的视频就收藏。需要整理时运行一次同步，新收藏会变成可搜索的本地 Markdown 笔记。默认采集**收藏**；用户明确说“喜欢/点赞”时才采集喜欢列表，二者绝不混用。
 

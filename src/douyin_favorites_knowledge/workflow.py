@@ -22,8 +22,10 @@ from .security import assert_safe_value
 
 
 SCHEMA_VERSION = 1
-AWEME_ID = re.compile(r"^[0-9]{6,30}$")
-SOURCES = frozenset({"collection", "like", "import"})
+# 抖音 aweme_id 为 6-30 位纯数字；小红书 note_id 为 24 位十六进制串。
+# 两者共用 aweme_id 字段，靠 source 区分（collection/like/xhs），ledger key = source:aweme_id。
+AWEME_ID = re.compile(r"^(?:[0-9]{6,30}|[0-9a-f]{24})$")
+SOURCES = frozenset({"collection", "like", "xhs", "import"})
 # Non-identity metadata. Nickname changes must not abort sync or overwrite the note body.
 # Identity is the ledger key (source + aweme_id). Title, description and transcript
 # stay content-critical. The old ``tags`` field was removed; legacy ledgers are
@@ -407,7 +409,11 @@ def normalize_item(raw: dict[str, Any]) -> dict[str, Any]:
         "transcript_source": _text(raw, "transcript_source") or ("provided" if transcript else "none"),
         "transcript_status": _text(raw, "transcript_status") or ("success" if transcript else "not_requested"),
         "observed_at": _text(raw, "observed_at"),
-        "source_url": f"https://www.douyin.com/video/{aweme_id}",
+        "source_url": (
+            f"https://www.xiaohongshu.com/explore/{aweme_id}"
+            if source == "xhs"
+            else f"https://www.douyin.com/video/{aweme_id}"
+        ),
         "source": source,
     }
     item["content_sha256"] = _content_hash(item)

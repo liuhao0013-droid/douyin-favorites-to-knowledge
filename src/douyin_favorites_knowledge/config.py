@@ -75,6 +75,21 @@ def default_config_path() -> Path:
     return root / "douyin-favorites-to-knowledge" / "config.json"
 
 
+def default_xhs_config_path() -> Path:
+    """小红书独立配置路径；与抖音配置/账本完全隔离。"""
+    override = os.environ.get("XHS_FAVORITES_CONFIG")
+    if override:
+        return Path(override).expanduser().resolve()
+    system = platform.system()
+    if system == "Darwin":
+        root = Path.home() / "Library" / "Application Support"
+    elif system == "Windows":
+        root = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
+    else:
+        root = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    return root / "xhs-favorites-to-knowledge" / "config.json"
+
+
 def _stage_config(raw: dict[str, Any], name: str) -> StageConfig:
     value = raw.get(name, {})
     if not isinstance(value, dict):

@@ -11,8 +11,28 @@
 | `src/douyin_favorites_knowledge/cli.py` | 新增 `list-folders`、`setup-folders` 子命令；`sync`、`daily`、`scan` 新增 `--folder-id`；未传时按配置 `sync_folders`（引导勾选的夹）同步；B 方案回填改用 `resolve_note_path` |
 | `src/douyin_favorites_knowledge/config.py` | Config 新增 `sync_folders: tuple[str, ...]`（选中的 folder_id，仅存本机配置）；`load_config` 允许并校验该字段 |
 | `src/douyin_favorites_knowledge/summary_provider.py` | **新增**：OpenAI 兼容接口的摘要生成器（`analyze-auto` 用），走 `/v1/chat/completions`，默认硅基流动免费模型 |
+| `src/douyin_favorites_knowledge/xhs_collector.py` | **新增**：小红书收藏专辑采集器（独立 profile / 登录态）；`list_boards()` 扫描专辑、`board_notes()` 从 DOM 抓带 token 的笔记链接、`note_detail()` 抽正文与视频流。专辑名不写死 |
+| `src/douyin_favorites_knowledge/workflow.py` | `AWEME_ID` 正则兼容小红书 24 位十六进制 note_id；`SOURCES` 新增 `xhs`；`source_url` 按平台生成（`xiaohongshu.com/explore/`） |
+| `src/douyin_favorites_knowledge/config.py` / `cli.py` | 新增 `default_xhs_config_path()`（独立配置）；新增 `xhs-setup`/`xhs-login`/`xhs-list-boards`/`xhs-setup-boards`/`xhs-sync` 命令，复用同一套入库/摘要流程 |
 
-账本与防重逻辑不变（key 仍为 `source:aweme_id`；hash 语义未动）。
+账本与防重逻辑不变（key 仍为 `source:aweme_id`；hash 语义未动）。小红书用独立账本与目录，与抖音互不干扰。
+
+## 小红书收藏专辑同步
+
+抖音之外的第二数据源。**专辑名不写死**，流程与抖音一致：扫描 → 勾选 → 同步。配置、账本、登录态、笔记目录全部独立。
+
+```bash
+douyin-favorites-knowledge xhs-setup --knowledge-dir "./XHS Knowledge"  # 独立配置/账本
+douyin-favorites-knowledge xhs-login                                     # 扫码登录（独立 profile）
+douyin-favorites-knowledge xhs-list-boards                               # 列出全部专辑（名字+条数+board_id）
+douyin-favorites-knowledge xhs-setup-boards --select <board_id>          # 勾选；不带则交互
+douyin-favorites-knowledge xhs-sync                                      # 采集→转录→入库→摘要
+```
+
+- 专辑列表来自 `v1/board/user`；专辑内笔记从 DOM 的 `/board/<id>/<note_id>?xsec_token=` 链接提取（token 用于详情）；详情页正文取 `#detail-desc`，视频流取 `__INITIAL_STATE__`。
+- 小红书 Web API 带动态签名（`x-s`/`x-t`），由页面自身 JS 生成。本采集器只在浏览器上下文读已登录会话与渲染结果，**不逆向、不硬编码签名算法**；登录态失效重跑 `xhs-login`。
+- 图文笔记跳过语音转录（只存正文），视频笔记走 SenseVoice 并生成摘要；转录 emoji 保持平台原样。
+- 环境变量：`XHS_FAVORITES_CONFIG`（覆盖独立配置路径）、`XHS_FAVORITES_PROFILE_DIR`（覆盖独立 profile 路径）；转录仍共用 `SILICONFLOW_API_KEY`。
 
 ## 首次使用引导流程
 
