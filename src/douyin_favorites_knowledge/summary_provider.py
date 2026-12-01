@@ -372,15 +372,55 @@ def _norm_fragment(value: str) -> str:
     return re.sub(r"\s+", "", value or "").lower()
 
 
+def _fragments_overlap(a: str, b: str) -> bool:
+    """True when two reported fragments refer to (part of) the same span."""
+    na, nb = _norm_fragment(a), _norm_fragment(b)
+    return bool(na) and bool(nb) and (na in nb or nb in na)
+
+
+def _agreed_anchor(vote: dict[str, Any], partner: dict[str, Any], transcript: str) -> tuple[str, str] | None:
+    """Return (unique anchor, correction) when two votes agree, else None.
+
+    Models often report different granularities (R1: 「充cloud的会员」→
+    「充Claude的会员」; Xing: 「cloud」→「Claude」). The pair agrees when
+    splicing the shorter correction into the longer fragment's context
+    reproduces the longer correction text — then either fragment works as
+    the replacement anchor.
+    """
+    w1, w2 = vote["wrong"].strip(), partner["wrong"].strip()
+    if w1 == w2:
+        # Equal fragments must keep BOTH corrections: an earlier version
+        # assigned both slots from `vote`, silently turning a disagreement
+        # into an auto-applied "consensus".
+        short_w = long_w = w1
+        short_r, long_r = vote["right"].strip(), partner["right"].strip()
+    else:
+        short_w, long_w = (w1, w2) if len(w1) <= len(w2) else (w2, w1)
+        short_r = vote["right"].strip() if w1 == short_w else partner["right"].strip()
+        long_r = vote["right"].strip() if w1 == long_w else partner["right"].strip()
+    idx = long_w.find(short_w)
+    if idx < 0:
+        return None
+    if _norm_fragment(long_r) != _norm_fragment(long_w[:idx] + short_r + long_w[idx + len(short_w):]):
+        return None
+    if _find_unique(transcript, short_w) >= 0:
+        return short_w, short_r
+    if _find_unique(transcript, long_w) >= 0:
+        return long_w, long_r
+    return None
+
+
 def classify_consensus(
     suggestion_lists: list[dict[str, Any]],
     transcript: str,
 ) -> dict[str, Any]:
     """Split suggestions into auto-appliable consensus fixes and review items.
 
-    A fix lands in ``auto`` when at least two models flagged the same
-    fragment AND the fragment matches the transcript exactly once. Everything
-    else goes to ``review`` with canonical-term confidence annotations.
+    A fix lands in ``auto`` only when TWO DIFFERENT models flagged overlapping
+    fragments with the same correction, the anchor is unique in the transcript,
+    and the corrected text introduces no off-dictionary term. Two overlapping
+    reports from one model are duplicates, not consensus — never auto-applied.
+    Everything else goes to ``review`` with canonical-term annotations.
     """
     votes: list[dict[str, Any]] = []
     for entry in suggestion_lists:
@@ -388,91 +428,116 @@ def classify_consensus(
         for item in entry.get("items") or []:
             votes.append({**item, "model": model})
     auto: list[dict[str, Any]] = []
-    review: list[dict[str, Any]] = []
-    seen_auto: set[int] = set()
+    consumed: set[int] = set()       # votes applied or silently deduped
+    disagreements: dict[int, str] = {}  # vote index -> reason it stayed in review
+    disagree_models: dict[int, list[str]] = {}
+
+    def note_disagree(i: int, j: int) -> None:
+        for idx, peer in ((i, j), (j, i)):
+            text = f"models disagree on correction: 「{votes[peer]['right']}」"
+            current = disagreements.get(idx, "")
+            if text not in current:
+                disagreements[idx] = current + ("；" if current else "") + text
+            models = disagree_models.setdefault(idx, [])
+            peer_model = votes[peer]["model"]
+            if peer_model not in models:
+                models.append(peer_model)
+
     for i, vote in enumerate(votes):
-        if i in seen_auto:
-            continue
-        allies = [
-            other for j, other in enumerate(votes)
-            if j != i and (
-                _norm_fragment(vote["wrong"]) in _norm_fragment(other["wrong"])
-                or _norm_fragment(other["wrong"]) in _norm_fragment(vote["wrong"])
-            )
-        ]
-        partner = allies[0] if allies else None
-        if partner is None:
-            continue
-        # Models often report different granularities (R1: 「充cloud的会员」→
-        # 「充Claude的会员」; Xing: 「cloud」→「Claude」). The pair agrees when
-        # splicing the shorter correction into the longer fragment's context
-        # reproduces the longer correction text — then either fragment works
-        # as the replacement anchor.
-        short_w = min((vote["wrong"].strip(), partner["wrong"].strip()), key=len)
-        long_w = max((vote["wrong"].strip(), partner["wrong"].strip()), key=len)
-        short_r = vote["right"].strip() if vote["wrong"].strip() == short_w else partner["right"].strip()
-        long_r = vote["right"].strip() if vote["wrong"].strip() == long_w else partner["right"].strip()
-        idx = long_w.find(short_w)
-        splice_ok = idx >= 0 and _norm_fragment(long_r) == _norm_fragment(
-            long_w[:idx] + short_r + long_w[idx + len(short_w):]
-        )
-        anchor: str | None = None
-        anchor_right = ""
-        if splice_ok:
-            if _find_unique(transcript, short_w) >= 0:
-                anchor, anchor_right = short_w, short_r
-            elif _find_unique(transcript, long_w) >= 0:
-                anchor, anchor_right = long_w, long_r
-            if anchor is not None:
-                auto.append({
-                    "wrong": anchor,
-                    "right": anchor_right,
-                    "reason": vote.get("reason") or partner.get("reason") or "",
-                    "models": [vote["model"], partner["model"]],
-                })
-            else:
-                review.append({**vote, "models": [vote["model"], partner["model"]], "note": "fragment not unique in transcript"})
-        else:
-            review.append({
-                **vote, "models": [vote["model"], partner["model"]],
-                "note": f"models disagree on correction: 「{partner['right']}」",
-            })
-        seen_auto.add(i)
-        for k, other in enumerate(votes):
-            if k != i and (
-                _norm_fragment(vote["wrong"]) in _norm_fragment(other["wrong"])
-                or _norm_fragment(other["wrong"]) in _norm_fragment(vote["wrong"])
-            ):
-                seen_auto.add(k)
-    counted: set[int] = set()
-    for i, vote in enumerate(votes):
-        if i in seen_auto or i in counted:
+        if i in consumed:
             continue
         if _norm_fragment(vote["wrong"]) == _norm_fragment(vote["right"]):
-            counted.add(i)  # noise: the model "corrected" a fragment to itself
+            continue  # noise: model "corrected" a fragment to itself
+        # Same-model overlapping reports are echoes: dedupe, never consensus.
+        for j, other in enumerate(votes):
+            if (j != i and j not in consumed and other["model"] == vote["model"]
+                    and _fragments_overlap(vote["wrong"], other["wrong"])):
+                consumed.add(j)
+        allies = [
+            j for j, other in enumerate(votes)
+            if j != i and j not in consumed and other["model"] != vote["model"]
+            and _fragments_overlap(vote["wrong"], other["wrong"])
+        ]
+        if not allies:
             continue
+        agreed = None
+        for j in allies:
+            anchor = _agreed_anchor(vote, votes[j], transcript)
+            if anchor is None:
+                if _norm_fragment(vote["right"]) == _norm_fragment(votes[j]["right"]):
+                    # Same correction, but the fragment occurs more than once:
+                    # this is an anchor problem, not a model disagreement.
+                    disagreements.setdefault(i, "fragment not unique in transcript")
+                    disagreements.setdefault(j, "fragment not unique in transcript")
+                    models = disagree_models.setdefault(i, [])
+                    if votes[j]["model"] not in models:
+                        models.append(votes[j]["model"])
+                else:
+                    note_disagree(i, j)
+            elif agreed is None:
+                # Dictionary gate: an invented term must never be auto-applied
+                # even if both models independently guessed the same wrong name.
+                known, unknown = _canonical_check(anchor[1])
+                if known:
+                    agreed = (j, anchor)
+                else:
+                    disagreements[i] = f"off-dictionary correction: {', '.join(unknown)}"
+                    disagree_models.setdefault(i, [])
+                    note_disagree(i, j)
+        if agreed is not None:
+            j, (anchor, right) = agreed
+            auto.append({
+                "wrong": anchor,
+                "right": right,
+                "reason": vote.get("reason") or votes[j].get("reason") or "",
+                "models": [vote["model"], votes[j]["model"]],
+            })
+            consumed.add(i)
+            consumed.add(j)
+            disagreements.pop(i, None)
+            disagree_models.pop(i, None)
+
+    review: list[dict[str, Any]] = []
+    for i, vote in enumerate(votes):
+        if i in consumed:
+            continue
+        if _norm_fragment(vote["wrong"]) == _norm_fragment(vote["right"]):
+            continue  # noise filter applies to auto and review alike
         known, unknown = _canonical_check(vote["right"])
-        review.append({
-            **vote,
-            "canonical": known,
-            "unknown_terms": unknown,
-        })
-        counted.add(i)
+        entry: dict[str, Any] = {**vote, "canonical": known, "unknown_terms": unknown}
+        if i in disagreements:
+            entry["note"] = disagreements[i]
+            models = list(dict.fromkeys([vote["model"], *disagree_models.get(i, [])]))
+            entry["models"] = models
+        review.append(entry)
     return {"auto": auto, "review": review}
 
 
 def apply_consensus_fixes(transcript: str, fixes: list[dict[str, Any]]) -> dict[str, Any]:
-    """Apply unique-anchor consensus fixes back-to-front; never partial."""
-    updated = transcript
-    applied = []
+    """Apply fixes on the ORIGINAL text, back-to-front, without chaining.
+
+    All anchors are resolved once against the original transcript and
+    overlapping spans are skipped, so a fix can never match text introduced
+    by an earlier fix.
+    """
+    plan: list[tuple[int, int, dict[str, Any]]] = []
     for fix in fixes:
-        pos = _find_unique(updated, fix["wrong"])
+        needle = (fix["wrong"] or "").strip()
+        replacement = (fix["right"] or "").strip()
+        if not needle or not replacement:
+            continue
+        pos = _find_unique(transcript, needle)
         if pos < 0:
             continue
-        replacement = fix["right"].strip()
-        updated = updated[:pos] + replacement + updated[pos + len(fix["wrong"]):]
-        applied.append(fix)
-    return {"transcript": updated, "applied": applied}
+        start, end = pos, pos + len(needle)
+        if any(start < existing_end and end > existing_start
+               for existing_start, existing_end, _ in plan):
+            continue
+        plan.append((start, end, fix))
+    updated = transcript
+    for start, end, fix in sorted(plan, key=lambda span: span[0], reverse=True):
+        updated = updated[:start] + fix["right"].strip() + updated[end:]
+    return {"transcript": updated, "applied": [fix for _, _, fix in plan]}
 
 
 def proofread_free(

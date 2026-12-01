@@ -205,7 +205,12 @@ def parser() -> argparse.ArgumentParser:
         "--aweme-id", help="只处理指定条目；不填则处理知识库目录下全部带转录笔记"
     )
     proofread_cmd.add_argument(
-        "--force", action="store_true", help="连已跑过免费校对（+free_consensus）的也重新跑"
+        "--skip-done", action="store_true",
+        help="跳过带 +free_consensus 标记的笔记（不推荐：模型输出有随机性，重跑可补漏）",
+    )
+    proofread_cmd.add_argument(
+        "--force", action="store_true",
+        help="兼容旧用法；现在默认就会重跑已校对笔记，此参数无需再传",
     )
     proofread_cmd.add_argument("--dry-run", action="store_true", help="只打印计划，不写笔记与账本")
 
@@ -1432,7 +1437,7 @@ def _proofread_stored(args: argparse.Namespace, config: Config) -> int:
                 continue
             original_text, item = rebuilt
             source = str(item["transcript_source"])
-            if source.endswith(PROOFREAD_SOURCE_SUFFIX) and not args.force:
+            if source.endswith(PROOFREAD_SOURCE_SUFFIX) and getattr(args, "skip_done", False):
                 stats["skipped_already"] += 1
                 continue
             result = proofread_free(item["transcript"], title=str(item["title"]))
@@ -1463,8 +1468,10 @@ def _proofread_stored(args: argparse.Namespace, config: Config) -> int:
                 _rewrite_content_hash(config, item)
                 changed_hash = True
                 stats["consensus_applied"] += 1
+            # Always reconcile: an empty result must remove stale suggestions
+            # left by an earlier run (otherwise the note keeps misleading advice).
+            updated = _replace_review_section(updated, result["review"])
             if result["review"]:
-                updated = _replace_review_section(updated, result["review"])
                 stats["review_flagged"] += 1
             if updated != original_text:
                 atomic_write_text(path, updated)
@@ -1481,6 +1488,8 @@ def _proofread_stored(args: argparse.Namespace, config: Config) -> int:
             )
     if args.dry_run:
         stats["status"] = "dry_run"
+    if stats["skipped_already"]:
+        stats["hint"] = "用不带 --skip-done 的命令重跑可补漏（已应用的修复因锚不再唯一会自动跳过）"
     _print(stats)
     return 0
 
