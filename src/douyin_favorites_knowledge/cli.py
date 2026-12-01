@@ -27,15 +27,19 @@ from .summary_provider import (
     DEFAULT_ENDPOINT,
     DEFAULT_MAX_CHARS,
     DEFAULT_MODEL,
+    add_user_terms,
     check_environment,
     generate_summary,
     proofread_free,
+    set_user_terms_path,
 )
 from .siliconflow_vision import read_screen
 from .vision_policy import vision_enabled
 from .workflow import (
     _content_hash,
     _frontmatter_string,
+    _hash_matches_ledger,
+    _ledger_key,
     _replace_frontmatter_string,
     _rewrite_content_hash,
     analyze_pending,
@@ -194,6 +198,18 @@ def parser() -> argparse.ArgumentParser:
         "--force", action="store_true", help="连已有摘要的笔记也重新生成"
     )
     analyze_auto.add_argument("--dry-run", action="store_true", help="只生成预览，不写笔记")
+
+    # ---- 手动改过笔记后把账本 hash 对齐 ----
+    rehash_cmd = commands.add_parser(
+        "rehash",
+        help="手动改过笔记转录/正文后，把笔记当前版本的 hash 写回账本（默认只预览）",
+    )
+    rehash_cmd.add_argument("--config", type=Path, help="可选配置路径")
+    rehash_cmd.add_argument("--aweme-id", help="只处理指定条目；不填则检查全部笔记")
+    rehash_cmd.add_argument(
+        "--apply", action="store_true",
+        help="真正写回账本；不加只打印漂移清单（推荐先预览）",
+    )
 
     # ---- 免费双模型共识校对：刷存量转录错别字 ----
     proofread_cmd = commands.add_parser(
@@ -848,6 +864,8 @@ def _apply_free_proofread(raw_items: list[dict], config: Config) -> list[dict]:
         return raw_items
     changed = 0
     reviewed = 0
+    pending: list[dict[str, Any]] = []
+    set_user_terms_path(config.ledger_path.parent / "canonical_terms.json")
     for item in raw_items:
         transcript = str(item.get("transcript") or "").strip()
         if not transcript or item.get("transcript_status") != "success":
@@ -861,6 +879,10 @@ def _apply_free_proofread(raw_items: list[dict], config: Config) -> list[dict]:
             continue
         if result["errors"]:
             item.setdefault("proofread_errors", []).extend(result["errors"])
+            pending.append({
+                "aweme_id": str(item.get("aweme_id") or "?"),
+                "errors": result["errors"],
+            })
         if result["auto_fixes"]:
             item["transcript"] = result["transcript"]
             item["transcript_source"] = str(item.get("transcript_source") or "none") + PROOFREAD_SOURCE_SUFFIX
@@ -868,8 +890,16 @@ def _apply_free_proofread(raw_items: list[dict], config: Config) -> list[dict]:
         if result["review"]:
             item["proofread_review"] = result["review"]
             reviewed += 1
-    if changed or reviewed:
-        _print({"status": "proofread", "consensus_applied": changed, "review_flagged": reviewed})
+    if changed or reviewed or pending:
+        report: dict[str, Any] = {
+            "status": "proofread", "consensus_applied": changed, "review_flagged": reviewed,
+        }
+        if pending:
+            # A failed fresh proofread is otherwise permanent: promoted notes
+            # reuse their transcript and never re-enter this stage.
+            report["pending"] = pending
+            report["hint"] = "校对失败的条目不会自动重试；跑 proofread 可补漏"
+        _print(report)
     return raw_items
 
 
@@ -1370,6 +1400,31 @@ def _replace_review_section(text: str, review: list[dict[str, Any]]) -> str:
     return text[:source_at] + "\n".join(lines) + "\n" + text[source_at:]
 
 
+_REVIEW_SUGGESTION = re.compile(r"^- 「(.+?)」→「(.+?)」（来源:", re.M)
+
+
+def _accepted_review_terms(note_text: str, transcript: str) -> list[str]:
+    """English terms from review suggestions the user applied by hand.
+
+    A suggestion counts as accepted when its wrong fragment is gone from the
+    transcript and its corrected fragment is now present. Heuristic on purpose:
+    no extra marker in the note, and stale suggestions are cleared by the
+    normal review-section reconcile right after this.
+    """
+    start = note_text.find(_REVIEW_HEADING)
+    if start < 0:
+        return []
+    stop = re.compile(r"^## ", re.M).search(note_text, start + len(_REVIEW_HEADING))
+    block = note_text[start: stop.start() if stop else len(note_text)]
+    terms: list[str] = []
+    for match in _REVIEW_SUGGESTION.finditer(block):
+        wrong, right = match.group(1).strip(), match.group(2).strip()
+        if not wrong or not right or wrong in transcript or right not in transcript:
+            continue
+        terms.extend(re.findall(r"[A-Za-z][A-Za-z0-9.\-]*", right))
+    return terms
+
+
 def _item_from_note(note_path: Path) -> tuple[str, dict[str, Any]] | None:
     """Rebuild the hash-relevant item from a promoted note (voice notes only)."""
     text = note_path.read_text(encoding="utf-8")
@@ -1406,6 +1461,60 @@ def _item_from_note(note_path: Path) -> tuple[str, dict[str, Any]] | None:
     return text, item
 
 
+def _rehash_stored(args: argparse.Namespace, config: Config) -> int:
+    """Align ledger hashes with the CURRENT note text after manual edits.
+
+    Editing a transcript by hand (e.g. accepting a review suggestion) changes
+    its content hash, so every later sync reports content drift and stops.
+    Preview by default; ``--apply`` writes the note's current hash back.
+    """
+    index = scan_note_index(config)
+    seen_paths: dict[Path, str] = {}
+    for key, path in index.items():
+        seen_paths.setdefault(path, key)
+    ledger: dict[str, str] = {}
+    if config.ledger_path.exists():
+        with sqlite3.connect(config.ledger_path) as conn:
+            ledger = dict(conn.execute("select aweme_id, content_sha256 from promotions"))
+    stats: dict[str, Any] = {
+        "status": "applied" if args.apply else "preview",
+        "scanned": 0, "matching": 0, "drift": 0, "updated": 0, "items": [],
+    }
+    for path in sorted(seen_paths):
+        aweme_id = _frontmatter_string(path, "aweme_id") or "?"
+        if getattr(args, "aweme_id", None) and args.aweme_id != aweme_id:
+            continue
+        rebuilt = _item_from_note(path)
+        if rebuilt is None:
+            continue
+        _, item = rebuilt
+        stats["scanned"] += 1
+        key = _ledger_key(item)
+        known = ledger.get(key) or ledger.get(f"{item.get('source')}:{aweme_id}")
+        current = item["content_sha256"]
+        # Reuse the same legacy-schema / migration-marker compatibility as sync;
+        # a raw string compare would wrongly flag SCHEMA_MIGRATED_V2 as drift.
+        if known is not None and _hash_matches_ledger(config, item, known, persist=False):
+            stats["matching"] += 1
+            continue
+        stats["drift"] += 1
+        entry: dict[str, Any] = {
+            "aweme_id": aweme_id,
+            "note": path.name,
+            "ledger_hash": (known or "")[:12],
+            "note_hash": current[:12],
+        }
+        if args.apply:
+            _rewrite_content_hash(config, item)
+            stats["updated"] += 1
+            entry["updated"] = True
+        stats["items"].append(entry)
+    if stats["drift"] and not args.apply:
+        stats["hint"] = "确认无误后加 --apply 写回账本；只想处理一条就加 --aweme-id <ID>"
+    _print(stats)
+    return 0
+
+
 def _proofread_stored(args: argparse.Namespace, config: Config) -> int:
     """Free two-model consensus proofreading for already-promoted notes.
 
@@ -1417,6 +1526,7 @@ def _proofread_stored(args: argparse.Namespace, config: Config) -> int:
     if not stage.enabled or stage.provider != "free_consensus":
         _print({"status": "skipped", "reason": "proofreading disabled in config"})
         return 0
+    set_user_terms_path(config.ledger_path.parent / "canonical_terms.json")
     index = scan_note_index(config)
     seen_paths: dict[Path, str] = {}
     for key, path in index.items():
@@ -1436,6 +1546,10 @@ def _proofread_stored(args: argparse.Namespace, config: Config) -> int:
                 stats["skipped_already"] += 1
                 continue
             original_text, item = rebuilt
+            if not args.dry_run:
+                learned = add_user_terms(_accepted_review_terms(original_text, item["transcript"]))
+                if learned:
+                    stats.setdefault("learned_terms", []).extend(learned)
             source = str(item["transcript_source"])
             if source.endswith(PROOFREAD_SOURCE_SUFFIX) and getattr(args, "skip_done", False):
                 stats["skipped_already"] += 1
@@ -1656,6 +1770,8 @@ def main(argv: list[str] | None = None) -> int:
             return _analyze_auto(args, config)
         if args.command == "proofread":
             return _proofread_stored(args, config)
+        if args.command == "rehash":
+            return _rehash_stored(args, config)
         if args.command == "sync":
             return _sync(args, config)
         if args.command == "daily":

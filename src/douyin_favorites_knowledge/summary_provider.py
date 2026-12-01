@@ -17,6 +17,7 @@ import os
 import re
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any, Callable
 
 from .security import assert_safe_value, safe_error_message
@@ -281,10 +282,47 @@ _LIST_BODY = re.compile(r"\[.*\]", re.S)
 _TRAILING_COMMA = re.compile(r",\s*([}\]])")
 
 
+# User-confirmed terms are learned from review suggestions the user applied by
+# hand. Kept in a local JSON file next to the ledger, never in source code.
+_USER_TERMS_PATH: Path | None = None
+_USER_TERMS: frozenset[str] = frozenset()
+
+
+def set_user_terms_path(path: Path) -> None:
+    """Load (or reset) the per-installation user term dictionary."""
+    global _USER_TERMS_PATH, _USER_TERMS
+    _USER_TERMS_PATH = Path(path)
+    _USER_TERMS = frozenset()
+    if not _USER_TERMS_PATH.exists():
+        return
+    try:
+        data = json.loads(_USER_TERMS_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    if isinstance(data, list):
+        _USER_TERMS = frozenset(str(t).lower().rstrip(".") for t in data if str(t).strip())
+
+
+def add_user_terms(terms: list[str]) -> list[str]:
+    """Persist newly confirmed terms; return the ones actually added."""
+    global _USER_TERMS
+    cleaned = {str(t).lower().rstrip(".") for t in terms if str(t).strip()}
+    fresh = cleaned - _USER_TERMS - {t.lower() for t in CANONICAL_TERMS}
+    if not fresh:
+        return []
+    _USER_TERMS = frozenset(_USER_TERMS | fresh)
+    if _USER_TERMS_PATH is not None:
+        _USER_TERMS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        _USER_TERMS_PATH.write_text(
+            json.dumps(sorted(_USER_TERMS), ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    return sorted(fresh)
+
+
 def _canonical_check(right: str) -> tuple[bool, list[str]]:
     """Return (all_terms_known, unknown_terms) for a corrected fragment."""
     tokens = re.findall(r"[A-Za-z][A-Za-z0-9.\-]*", right or "")
-    unknown = sorted({t.lower().rstrip(".") for t in tokens} - CANONICAL_TERMS)
+    unknown = sorted({t.lower().rstrip(".") for t in tokens} - CANONICAL_TERMS - _USER_TERMS)
     return not unknown, unknown
 
 
