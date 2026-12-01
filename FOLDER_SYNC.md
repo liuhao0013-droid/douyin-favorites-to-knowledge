@@ -22,7 +22,7 @@
 | 字段 | 取值 | 说明 |
 |---|---|---|
 | `platform` | `douyin` / `xhs` | 平台身份，**参与账本 key**，稳定不变 |
-| `source` | 收藏夹/专辑的可读名称（如「同步」「技能」） | 展示用，**不进账本 key**，收藏夹改名不会导致重复同步 |
+| `source` | 收藏夹/专辑的可读名称（如「灵感」「待读」） | 展示用，**不进账本 key**，收藏夹改名不会导致重复同步 |
 
 账本 key = `platform:aweme_id`。旧版把平台/采集模式混在 `source`（collection/like/xhs）里，key 为 `source:aweme_id`；升级后保留旧 key 与 `SCHEMA_MIGRATED_V2` 标记兼容，首次同步自动识别为已入库，不会重复写入。小红书笔记的 `author` 从详情页 `.username` 抽取。小红书用独立账本与目录，与抖音互不干扰。
 
@@ -133,6 +133,39 @@ douyin-favorites-knowledge analyze-auto --aweme-id <ID> --force --dry-run
 
 模型输出经 `<think>` 剥离 + `assert_safe_value` 双重过滤；转录默认最多送 16000 字符（超出截断并在结果里标 `truncated:true`）。API key 只走环境变量，不写进配置或笔记，错误信息经 `safe_error_message` 脱敏。单条 API 失败被隔离成 `status:error`，不中断其它条目、不写坏笔记。
 
+## 转录错别字校对（免费双模型共识）
+
+转录完成后、写摘要之前，可对 ASR 错字做一轮**零成本**校对。原理：两个长期免费的模型（`deepseek-ai/DeepSeek-R1-0528-Qwen3-8B` + `XingChenAGI/Xing4.0-29B`）各自只输出一份「错误清单」，**只有两边都报的才自动应用**；单方建议只写进笔记的 `### 校对建议` 区块供人工确认，绝不自动改正文。模型不重写全文，所以口头禅、emoji、语气、分段不会被误删。
+
+```bash
+# 对已入库笔记跑校对（默认会重跑已校对条目补漏；已修的错字因锚消失自动跳过）
+douyin-favorites-knowledge proofread
+douyin-favorites-knowledge proofread --dry-run              # 只打印计划
+douyin-favorites-knowledge proofread --aweme-id <ID>         # 只处理一条
+douyin-favorites-knowledge proofread --skip-done             # 跳过已校对条目
+# 小红书独立账本用 --config 指向其配置文件：
+douyin-favorites-knowledge proofread --config <XHS_CONFIG>
+```
+
+- 前置：环境变量 `SILICONFLOW_API_KEY`（与转录/摘要共用同一把 key）；两个校对模型长期免费，不产生费用。
+- `sync` 对新采集的条目会自动跑校对；失败不会阻断入库，会在结果里列 `pending`，提示手动跑 `proofread` 补漏。
+- 校对结果只改转录正文与 `transcript_source`（加 `+free_consensus` 后缀），并同步重写账本 hash；`### 校对建议` 区块是**纯展示**，不进 hash。
+- 重跑是幂等的：两模型输出有随机性，多跑几轮能抓到前一轮漏掉的错字。
+- 不想要这功能：配置里写 `"proofreading": {"enabled": false, "provider": "none"}`（`light` 模式默认强制关闭）。
+
+### 人工采纳建议后的账本对齐 `rehash`
+
+如果你照 `### 校对建议` 手动改了笔记里的转录或正文，笔记内容和账本 hash 就会不一致，下一次 `sync` 会判定 `promoted item changed` 并停在这条。用 `rehash` 对齐：
+
+```bash
+douyin-favorites-knowledge rehash                          # 默认只预览漂移清单，不写
+douyin-favorites-knowledge rehash --aweme-id <ID>           # 只看指定条目
+douyin-favorites-knowledge rehash --aweme-id <ID> --apply   # 确认无误后写回账本
+douyin-favorites-knowledge rehash --config <XHS_CONFIG>     # 小红书独立账本
+```
+
+确认过的术语写进账本旁的 `canonical_terms.json`（自动回流，不进版本库），下次校对不再当「词典外写法」标记。
+
 ## 接口适配说明（供排查同步失败）
 
 上游字段映射是照公开端点清单写的，与抖音真实接口有出入。本 fork 按实际抓包修正：
@@ -156,6 +189,8 @@ douyin-favorites-knowledge analyze-auto --aweme-id <ID> --force --dry-run
 ## 隐私与安全（上传/分享前必读）
 
 - 不要把 `SILICONFLOW_API_KEY`、抖音浏览器 profile / cookies、`config.json`、`review.json` / `approval.json`、真实收藏导出与生成的个人笔记、飞书 webhook 提交进仓库；Key 和 webhook 都只从环境变量读取。
-- 不要硬编码自己的 `folder_id` 或收藏夹名（属于个人数据），走命令行参数或本机配置。
+- 不要硬编码自己的 `folder_id` 或收藏夹名（属于个人数据），走命令行参数或本机配置；文档和测试用例里的收藏夹名、视频 ID 必须使用中性合成示例。
+- 校对器输出的「错误清单」和测试里的错字案例，只用通用合成例子；不要把自己收藏转录里的真实句子、作者昵称、专有名词写进代码注释或测试。
+- 人工采纳术语后生成的 `canonical_terms.json` 存于账本旁、含个人词表，已被 `.gitignore` 排除，不要提交。
 - 本仓库 **MIT 授权**：允许修改与再发布，但必须保留原 `LICENSE` 文件与版权声明；若在 README 中说明来源，请注明「基于 tars1230/douyin-favorites-to-knowledge 修改」并附原项目链接。
 - 项目按"现状"提供、无担保；依赖的抖音私有接口不受上游维护承诺覆盖。

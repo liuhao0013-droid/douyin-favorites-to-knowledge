@@ -242,7 +242,7 @@ def correct_transcript(
 #
 # Rationale (validated 2026-11-30/12-01 on real transcripts): full-rewrite
 # proofreading by free small models produces hallucinated proper nouns
-# (infra→英飞凌, 月球大叔→硅谷) and dropped fillers. Asking the same free
+# (infra→a company name, a person→a different person) and dropped fillers. Asking the same free
 # models for a JSON list of suspected typos keeps them honest; applying only
 # fixes BOTH models report removes the hallucinations entirely. Single-model
 # findings are written to the note as a review section, never auto-applied.
@@ -419,8 +419,8 @@ def _fragments_overlap(a: str, b: str) -> bool:
 def _agreed_anchor(vote: dict[str, Any], partner: dict[str, Any], transcript: str) -> tuple[str, str] | None:
     """Return (unique anchor, correction) when two votes agree, else None.
 
-    Models often report different granularities (R1: 「充cloud的会员」→
-    「充Claude的会员」; Xing: 「cloud」→「Claude」). The pair agrees when
+    Models often report different granularities (R1: 「用calude写稿」→
+    「用Claude写稿」; Xing: 「claude」→「Claude」). The pair agrees when
     splicing the shorter correction into the longer fragment's context
     reproduces the longer correction text — then either fragment works as
     the replacement anchor.

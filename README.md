@@ -1,6 +1,6 @@
 # 抖音收藏转本地知识库
 
-> **关于这个仓库**：本项目是基于 [tars1230/douyin-favorites-to-knowledge](https://github.com/tars1230/douyin-favorites-to-knowledge)（MIT License）修改的 fork，原 `LICENSE` 与版权声明完整保留。相比上游，本 fork 新增了**指定收藏夹同步**、**首次使用引导**、**可读笔记命名**、**摘要生成（三条入口）**、**小红书收藏专辑同步**等能力，详见 [FOLDER_SYNC.md](FOLDER_SYNC.md)。下方 README 为上游原文档；安装时请 clone **本仓库地址**以获取这些改造（文中出现的上游 clone 地址仅作示例）。本项目按现状提供，依赖的抖音/小红书私有接口可能随时变更。
+> **关于这个仓库**：本项目是基于 [tars1230/douyin-favorites-to-knowledge](https://github.com/tars1230/douyin-favorites-to-knowledge)（MIT License）修改的 fork，原 `LICENSE` 与版权声明完整保留。相比上游，本 fork 新增了**指定收藏夹同步**、**首次使用引导**、**可读笔记命名**、**摘要生成（三条入口）**、**小红书收藏专辑同步**、**免费双模型共识校对（`proofread`）**、**手动改笔记后的账本对齐（`rehash`）**等能力，详见 [FOLDER_SYNC.md](FOLDER_SYNC.md)。下方 README 为上游原文档；安装时请 clone **本仓库地址**以获取这些改造（文中出现的上游 clone 地址仅作示例）。本项目按现状提供，依赖的抖音/小红书私有接口可能随时变更。
 
 ### 小红书收藏专辑同步（本 fork 新增）
 

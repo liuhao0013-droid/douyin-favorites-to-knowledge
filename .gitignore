@@ -16,3 +16,4 @@ approval.json
 *.sqlite3.bak*
 .env
 .env.local
+canonical_terms.json

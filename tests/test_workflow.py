@@ -1659,7 +1659,7 @@ class LegacyTagsMigrationTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.root = Path(self.temp.name)
         self.base = {
-            "aweme_id": "7712397752893820201",
+            "aweme_id": "7000000000000000042",
             "title": "旧笔记标题",
             "author": "旧作者",
             "description": "desc",
@@ -1667,7 +1667,7 @@ class LegacyTagsMigrationTests(unittest.TestCase):
             "transcript_source": "siliconflow_sensevoice",
             "transcript_status": "success",
             "observed_at": "2026-11-27T14:50:07+00:00",
-            "source_url": "https://www.douyin.com/video/7712397752893820201",
+            "source_url": "https://www.douyin.com/video/7000000000000000042",
             "source": "collection",
         }
 
