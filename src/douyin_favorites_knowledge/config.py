@@ -52,15 +52,29 @@ class Config:
     # Human-readable folder names keyed by folder_id. Used as the note's
     # ``source`` field. Personal data, lives only in the local config.
     sync_folder_names: dict[str, str] | None = None
+    # Free two-model consensus proofreading. ``None`` keeps the default
+    # (enabled for full mode, forced off for light mode) without forcing
+    # existing config files to gain a new section.
+    proofreading: StageConfig | None = None
 
     def enrichment_stages(self) -> tuple[StageConfig, ...]:
         return tuple(stage for stage in (self.transcription, self.analysis) if stage.enabled)
+
+    def proofreading_stage(self) -> StageConfig:
+        if self.proofreading is not None:
+            return self.proofreading
+        enabled = self.mode != "light"
+        return StageConfig(
+            name="proofreading", enabled=enabled, provider="free_consensus",
+            adapter="", model="", options={},
+        )
 
 
 STAGE_PROVIDERS = {
     "transcription": {"none", "siliconflow", "bailian", "local_whisper", "local", "adapter"},
     "analysis": {"none", "local", "minimax", "adapter"},
     "notification": {"none", "feishu", "adapter"},
+    "proofreading": {"none", "free_consensus"},
 }
 
 
@@ -126,7 +140,7 @@ def _stage_config(raw: dict[str, Any], name: str) -> StageConfig:
             raise ValueError(f"config {name}.options.{option_name} must be a positive number")
     if enabled and provider == "none":
         raise ValueError(f"config {name}.provider cannot be none when enabled")
-    if enabled and provider not in {"siliconflow", "bailian", "local_whisper"} and not adapter:
+    if enabled and provider not in {"siliconflow", "bailian", "local_whisper", "free_consensus"} and not adapter:
         raise ValueError(f"config {name}.adapter is required when enabled")
     if not enabled and (provider != "none" or adapter or model or options):
         raise ValueError(f"disabled config {name} must not define provider settings")
@@ -155,7 +169,7 @@ def load_config(path: Path) -> Config:
     assert_safe_value(raw, "config")
     allowed = {"schema_version", "knowledge_dir", "ledger_path", "drift_policy", "sync_folders", "sync_folder_names"}
     if version == 2:
-        allowed.update({"mode", "transcription", "analysis", "notification"})
+        allowed.update({"mode", "transcription", "analysis", "notification", "proofreading"})
     unknown = set(raw) - allowed
     if unknown:
         raise ValueError(f"unknown config fields: {sorted(unknown)}")
@@ -195,8 +209,25 @@ def load_config(path: Path) -> Config:
     stages = {
         name: _stage_config(raw if version == 2 else {}, name)
         for name in STAGE_PROVIDERS
+        if name != "proofreading"
     }
-    if mode == "light" and any(stage.enabled for stage in stages.values()):
+    # Free consensus proofreading is zero-cost and on by default for full
+    # mode; an explicit "proofreading" section overrides the default.
+    raw_proofreading = raw.get("proofreading") if version == 2 else None
+    if isinstance(raw_proofreading, dict) and raw_proofreading:
+        stages["proofreading"] = _stage_config(raw, "proofreading")
+    else:
+        stages["proofreading"] = StageConfig(
+            name="proofreading",
+            enabled=mode != "light",
+            provider="free_consensus",
+            adapter="",
+            model="",
+            options={},
+        )
+    if mode == "light" and any(
+        stage.enabled for name, stage in stages.items() if name != "proofreading"
+    ):
         raise ValueError("light mode cannot enable optional stages")
     return Config(
         knowledge_dir=knowledge_dir,
@@ -209,4 +240,5 @@ def load_config(path: Path) -> Config:
         drift_policy=drift_policy,
         sync_folders=sync_folders,
         sync_folder_names=sync_folder_names,
+        proofreading=stages["proofreading"],
     )

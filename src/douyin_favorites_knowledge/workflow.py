@@ -58,11 +58,16 @@ def _text(raw: dict[str, Any], key: str) -> str:
 
 
 def _content_hash_payload(item: dict[str, Any], *, observed_at: str | None) -> dict[str, Any]:
-    """Hash identity. ``observed_at`` is display metadata, not content."""
+    """Hash identity. ``observed_at`` is display metadata, not content.
+
+    ``proofread_review`` is excluded on purpose: it is display-only advice
+    (single-model suggestions) rendered below the transcript. Promoted items
+    re-read from the note never carry it, so including it would fake drift.
+    """
     payload = {
         key: value
         for key, value in item.items()
-        if key not in {"content_sha256", "note", "observed_at"}
+        if key not in {"content_sha256", "note", "observed_at", "proofread_review"}
     }
     if observed_at is not None:
         payload["observed_at"] = observed_at
@@ -550,6 +555,19 @@ def render_note(item: dict[str, Any]) -> str:
         elif item["transcript_status"] != "not_requested":
             lines.extend(["### 转录", "", "未获得语音转录；上方原始描述不是逐字稿。", ""])
 
+    review = item.get("proofread_review")
+    if review:
+        lines.extend(["### 校对建议", ""])
+        lines.append("以下改动来自免费模型清单校对，未达到双模型共识，仅供人工确认后手动修改：")
+        lines.append("")
+        for entry in review:
+            flag = "" if entry.get("canonical") else " ⚠️ 词典外写法"
+            lines.append(
+                f"- 「{entry.get('wrong')}」→「{entry.get('right')}」"
+                f"（来源: {entry.get('model', '?')}{flag}；理由: {entry.get('reason') or '未提供'}）"
+            )
+        lines.append("")
+
     lines.extend(["## Source", "", item["source_url"], ""])
     note = "\n".join(lines)
     assert_safe_value(note, f"note:{item['aweme_id']}")
@@ -563,6 +581,9 @@ def render_note(item: dict[str, Any]) -> str:
 # framework, so B-plan backfill and drift detection keep working unchanged.
 
 SUMMARY_HEADING = "## 摘要"
+# Display-only section rendered between the transcript and Source. Never part
+# of the content hash; transcript readers must stop before it.
+REVIEW_SECTION_HEADING = "### 校对建议"
 
 
 def _note_frontmatter(text: str) -> str:
@@ -593,7 +614,13 @@ def note_transcript(text: str) -> str:
     for marker in ("### 转录\n\n", "### 画面上的字\n\n"):
         if marker in text:
             rest = text.split(marker, 1)[1]
-            return rest.split("\n## ", 1)[0].strip()
+            body = rest.split("\n## ", 1)[0]
+            # The display-only review section sits between the transcript and
+            # Source; it is not part of the transcript and must not leak into
+            # hash-relevant reads.
+            if REVIEW_SECTION_HEADING in body:
+                body = body.split(REVIEW_SECTION_HEADING, 1)[0]
+            return body.strip()
     return ""
 
 

@@ -27,10 +27,28 @@ DEFAULT_MODEL = "Qwen/Qwen3-8B"  # free tier per L's AI_API配置文档.md (2026
 DEFAULT_MAX_CHARS = 16000
 DEFAULT_MAX_TOKENS = 400
 
+PROOFREAD_MODEL_ENV = "SILICONFLOW_PROOFREAD_MODEL"
+PROOFREAD_DEFAULT_MODEL = "Qwen/Qwen3-14B"
+# Corrected text must stay close to the original length; a runaway rewrite
+# (dropping or inventing paragraphs) is discarded in favor of the raw ASR text.
+PROOFREAD_MIN_RATIO = 0.8
+PROOFREAD_MAX_RATIO = 1.2
+# Short transcripts tolerate small absolute drift (a few fixed proper nouns).
+PROOFREAD_ABS_ALLOWANCE = 40
+
 SYSTEM_PROMPT = (
     "你在整理一条收藏的视频笔记。请读转录，用2到3句中文客观概括这条视频讲了什么。"
     "只陈述内容本身：主题、提到的具体产品或人物、作者的主要说法。"
     "不要评价好坏，不要给建议，不要写行动启示，不要列表或标题，不要加开场白。"
+)
+
+PROOFREAD_SYSTEM_PROMPT = (
+    "你是语音识别(ASR)转录校对员。ASR输出常有同音字错误和专有名词识别错误，你要果断修正："
+    "1) 同音/近音字错误必须修（例如「大师/大叔」「登/用」「采访/3100」这类听错字）；"
+    "2) 英文产品名、人名、行话尽力还原为正确拼写（如 Mc→MCP、英飞尔→infra）；"
+    "3) 语义明显不通的片段结合上下文推断说话人本意后修正；"
+    "4) 正确的句子、语气词、口头禅、分段、表情符号一律原样保留，不改写不润色不增删。"
+    "直接输出修正后的全文，不要任何解释、前言、标记，也不要回显提示词。"
 )
 
 _THINK_BLOCK = re.compile(r"(?s)<think>.*?</think>")
@@ -146,4 +164,351 @@ def generate_summary(
         "model": model,
         "chars_used": len(body),
         "truncated": truncated,
+    }
+
+
+def _proofread_max_tokens(transcript: str) -> int:
+    """Give the model room for a full-length rewrite (CJK ≈ 1-2 tokens/char)."""
+    return min(8192, max(1024, int(len(transcript) * 2) + 256))
+
+
+def correct_transcript(
+    transcript: str,
+    *,
+    title: str = "",
+    model: str | None = None,
+    endpoint: str = DEFAULT_ENDPOINT,
+    api_key: str | None = None,
+    max_chars: int = DEFAULT_MAX_CHARS,
+    post: _POST | None = None,
+) -> dict[str, Any]:
+    """Fix obvious ASR typos in one transcript. Pure w.r.t. the filesystem.
+
+    Returns ``{"corrected", "applied", "model", "reason"}``. ``applied`` is
+    False when the model output fails the length guard, in which case the
+    caller keeps the raw transcript unchanged.
+    """
+    key = api_key if api_key is not None else os.environ.get(KEY_NAME, "")
+    if not key.strip():
+        raise ValueError(f"missing {KEY_NAME}; set it in the environment first")
+    if not (transcript or "").strip():
+        raise ValueError("nothing to proofread: transcript is empty")
+    chosen = (model or os.environ.get(PROOFREAD_MODEL_ENV, "") or PROOFREAD_DEFAULT_MODEL).strip()
+    if max_chars <= 0:
+        raise ValueError("max_chars must be positive")
+
+    body, truncated = truncate_transcript(transcript, max_chars)
+    payload: dict[str, Any] = {
+        "model": chosen,
+        "messages": [
+            {"role": "system", "content": PROOFREAD_SYSTEM_PROMPT},
+            {"role": "user", "content": (f"标题：{title.strip()}\n\n" if title.strip() else "") + f"转录：\n{body}"},
+        ],
+        "temperature": 0.1,
+        "max_tokens": _proofread_max_tokens(body),
+        "enable_thinking": False,
+    }
+    caller: _POST = post or _post_chat_completion
+    try:
+        raw = caller(endpoint, key, payload)
+        corrected = clean_model_output(raw)
+        assert_safe_value(corrected, "corrected transcript")
+    except (RuntimeError, ValueError) as exc:
+        return {"corrected": transcript, "applied": False, "model": chosen, "reason": str(exc)}
+
+    # Drop a stray prompt echo ("标题：…\n\n转录：" or bare "转录：") if the
+    # model prepended it before the actual transcript body.
+    echo_at = corrected.find("转录：")
+    if 0 <= echo_at <= 60:
+        corrected = corrected[echo_at + len("转录："):].strip()
+    elif corrected.startswith("转录："):
+        corrected = corrected[len("转录："):].strip()
+    original = body.rstrip("\n（转录已截断）")
+    drift = abs(len(corrected) - len(original))
+    ratio = len(corrected) / max(1, len(original))
+    if not (PROOFREAD_MIN_RATIO <= ratio <= PROOFREAD_MAX_RATIO) and drift > PROOFREAD_ABS_ALLOWANCE:
+        return {
+            "corrected": transcript,
+            "applied": False,
+            "model": chosen,
+            "reason": f"length guard rejected: ratio={ratio:.2f} drift={drift}",
+        }
+    return {"corrected": corrected, "applied": True, "model": chosen, "reason": "ok"}
+
+
+# ---------------------------------------------------------------------------
+# Free-tier list-mode proofreading (two-model consensus).
+#
+# Rationale (validated 2026-11-30/12-01 on real transcripts): full-rewrite
+# proofreading by free small models produces hallucinated proper nouns
+# (infra→英飞凌, 月球大叔→硅谷) and dropped fillers. Asking the same free
+# models for a JSON list of suspected typos keeps them honest; applying only
+# fixes BOTH models report removes the hallucinations entirely. Single-model
+# findings are written to the note as a review section, never auto-applied.
+# ---------------------------------------------------------------------------
+
+FREE_MODELS_ENV = "SILICONFLOW_FREE_PROOFREAD_MODELS"
+FREE_CONSENSUS_MODELS = (
+    "deepseek-ai/DeepSeek-R1-0528-Qwen3-8B",  # long-term free per pricing page
+    "XingChenAGI/Xing4.0-29B",  # officially ¥0; re-check pricing if errors appear
+)
+# Verified canonical spellings. A suggestion whose corrected text only uses
+# terms from this set is trustworthy; invented names are flagged for review.
+CANONICAL_TERMS = frozenset({
+    "agi", "agent", "agents.md", "ai", "anthropic", "api", "asr", "chatgpt",
+    "claude", "cloud", "coze", "crystal", "cursor", "database", "deepseek",
+    "dify", "douyin", "doubao", "gemini", "github", "gpt", "gpu", "harness",
+    "hardware", "infra", "ios", "kimi", "llm", "mcp", "n8n", "nebius",
+    "notion", "obsidian", "openai", "phd", "prompt", "rag", "sglang",
+    "siliconflow", "sensevoice", "switch", "context", "trae", "vllm",
+    "wechat", "weixin", "windows", "macos", "android", "coreweave",
+})
+
+LIST_SYSTEM_PROMPT = (
+    "你是语音识别(ASR)转录校对员。找出转录中「听错的同音字/专有名词」错误，输出JSON数组，每项："
+    '{"wrong": "原文错误片段（含前后各2-4个字以便定位，必须与原文逐字一致）", '
+    '"right": "修正后的片段", "reason": "一句话理由"}\n'
+    "规则：\n"
+    "1) 只报确定的听错字：同音错字、被听错的英文术语（如 context switch、agent、AGI、infra、MCP、Claude、Gemini）。\n"
+    "2) 不确定的专有名词、公司名一律不报。宁可漏报，不可错报。\n"
+    "3) 口头禅、语气词、分段、标点不是错误，不报。\n"
+    "4) 没有错误输出 []。\n"
+    "只输出JSON数组，禁止任何其他文字。"
+)
+
+_FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.M)
+_LIST_BODY = re.compile(r"\[.*\]", re.S)
+_TRAILING_COMMA = re.compile(r",\s*([}\]])")
+
+
+def _canonical_check(right: str) -> tuple[bool, list[str]]:
+    """Return (all_terms_known, unknown_terms) for a corrected fragment."""
+    tokens = re.findall(r"[A-Za-z][A-Za-z0-9.\-]*", right or "")
+    unknown = sorted({t.lower().rstrip(".") for t in tokens} - CANONICAL_TERMS)
+    return not unknown, unknown
+
+
+def _find_unique(text: str, fragment: str) -> int:
+    """Index of ``fragment`` in ``text`` when it occurs exactly once, else -1."""
+    needle = (fragment or "").strip()
+    if not needle:
+        return -1
+    if text.count(needle) == 1:
+        return text.index(needle)
+    return -1
+
+
+def fetch_suggestion_list(
+    model: str,
+    transcript: str,
+    *,
+    title: str = "",
+    endpoint: str = DEFAULT_ENDPOINT,
+    api_key: str | None = None,
+    timeout: int = 300,
+) -> dict[str, Any]:
+    """Ask one model for a JSON list of suspected ASR typos.
+
+    Returns ``{"items": [...], "model": ..., "error": None}``; on any failure
+    ``items`` is empty and ``error`` carries a safe message.
+    """
+    key = api_key if api_key is not None else os.environ.get(KEY_NAME, "")
+    if not key.strip():
+        raise ValueError(f"missing {KEY_NAME}; set it in the environment first")
+    if not (transcript or "").strip():
+        return {"items": [], "model": model, "error": None}
+    body, _ = truncate_transcript(transcript, DEFAULT_MAX_CHARS)
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": LIST_SYSTEM_PROMPT},
+            {"role": "user", "content": (f"标题：{title.strip()}\n\n" if title.strip() else "") + f"转录：\n{body}"},
+        ],
+        "temperature": 0.1,
+        "max_tokens": 8192,
+        "enable_thinking": False,
+    }
+    request = urllib.request.Request(
+        endpoint,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            resp_body = json.loads(response.read().decode("utf-8"))
+        raw = resp_body["choices"][0]["message"]["content"]
+    except urllib.error.HTTPError as exc:
+        return {"items": [], "model": model, "error": f"http error {exc.code}"}
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return {"items": [], "model": model, "error": f"unavailable: {safe_error_message(exc)}"}
+    except (json.JSONDecodeError, UnicodeDecodeError, KeyError, IndexError, TypeError) as exc:
+        return {"items": [], "model": model, "error": f"bad response: {safe_error_message(exc)}"}
+    raw = _THINK_BLOCK.sub("", str(raw)).strip()
+    raw = _FENCE.sub("", raw).strip()
+    match = _LIST_BODY.search(raw)
+    if not match:
+        return {"items": [], "model": model, "error": "no JSON array in response"}
+    try:
+        items = json.loads(match.group(0))
+    except json.JSONDecodeError:
+        try:
+            items = json.loads(_TRAILING_COMMA.sub(r"\1", match.group(0)))
+        except json.JSONDecodeError as exc:
+            return {"items": [], "model": model, "error": f"invalid JSON: {safe_error_message(exc)}"}
+    if not isinstance(items, list):
+        return {"items": [], "model": model, "error": "JSON is not an array"}
+    cleaned = []
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        wrong, right = entry.get("wrong"), entry.get("right")
+        if isinstance(wrong, str) and isinstance(right, str) and wrong.strip() and right.strip():
+            cleaned.append({"wrong": wrong, "right": right, "reason": str(entry.get("reason") or "")})
+    return {"items": cleaned, "model": model, "error": None}
+
+
+def _norm_fragment(value: str) -> str:
+    return re.sub(r"\s+", "", value or "").lower()
+
+
+def classify_consensus(
+    suggestion_lists: list[dict[str, Any]],
+    transcript: str,
+) -> dict[str, Any]:
+    """Split suggestions into auto-appliable consensus fixes and review items.
+
+    A fix lands in ``auto`` when at least two models flagged the same
+    fragment AND the fragment matches the transcript exactly once. Everything
+    else goes to ``review`` with canonical-term confidence annotations.
+    """
+    votes: list[dict[str, Any]] = []
+    for entry in suggestion_lists:
+        model = entry.get("model") or ""
+        for item in entry.get("items") or []:
+            votes.append({**item, "model": model})
+    auto: list[dict[str, Any]] = []
+    review: list[dict[str, Any]] = []
+    seen_auto: set[int] = set()
+    for i, vote in enumerate(votes):
+        if i in seen_auto:
+            continue
+        allies = [
+            other for j, other in enumerate(votes)
+            if j != i and (
+                _norm_fragment(vote["wrong"]) in _norm_fragment(other["wrong"])
+                or _norm_fragment(other["wrong"]) in _norm_fragment(vote["wrong"])
+            )
+        ]
+        partner = allies[0] if allies else None
+        if partner is None:
+            continue
+        # Models often report different granularities (R1: 「充cloud的会员」→
+        # 「充Claude的会员」; Xing: 「cloud」→「Claude」). The pair agrees when
+        # splicing the shorter correction into the longer fragment's context
+        # reproduces the longer correction text — then either fragment works
+        # as the replacement anchor.
+        short_w = min((vote["wrong"].strip(), partner["wrong"].strip()), key=len)
+        long_w = max((vote["wrong"].strip(), partner["wrong"].strip()), key=len)
+        short_r = vote["right"].strip() if vote["wrong"].strip() == short_w else partner["right"].strip()
+        long_r = vote["right"].strip() if vote["wrong"].strip() == long_w else partner["right"].strip()
+        idx = long_w.find(short_w)
+        splice_ok = idx >= 0 and _norm_fragment(long_r) == _norm_fragment(
+            long_w[:idx] + short_r + long_w[idx + len(short_w):]
+        )
+        anchor: str | None = None
+        anchor_right = ""
+        if splice_ok:
+            if _find_unique(transcript, short_w) >= 0:
+                anchor, anchor_right = short_w, short_r
+            elif _find_unique(transcript, long_w) >= 0:
+                anchor, anchor_right = long_w, long_r
+            if anchor is not None:
+                auto.append({
+                    "wrong": anchor,
+                    "right": anchor_right,
+                    "reason": vote.get("reason") or partner.get("reason") or "",
+                    "models": [vote["model"], partner["model"]],
+                })
+            else:
+                review.append({**vote, "models": [vote["model"], partner["model"]], "note": "fragment not unique in transcript"})
+        else:
+            review.append({
+                **vote, "models": [vote["model"], partner["model"]],
+                "note": f"models disagree on correction: 「{partner['right']}」",
+            })
+        seen_auto.add(i)
+        for k, other in enumerate(votes):
+            if k != i and (
+                _norm_fragment(vote["wrong"]) in _norm_fragment(other["wrong"])
+                or _norm_fragment(other["wrong"]) in _norm_fragment(vote["wrong"])
+            ):
+                seen_auto.add(k)
+    counted: set[int] = set()
+    for i, vote in enumerate(votes):
+        if i in seen_auto or i in counted:
+            continue
+        if _norm_fragment(vote["wrong"]) == _norm_fragment(vote["right"]):
+            counted.add(i)  # noise: the model "corrected" a fragment to itself
+            continue
+        known, unknown = _canonical_check(vote["right"])
+        review.append({
+            **vote,
+            "canonical": known,
+            "unknown_terms": unknown,
+        })
+        counted.add(i)
+    return {"auto": auto, "review": review}
+
+
+def apply_consensus_fixes(transcript: str, fixes: list[dict[str, Any]]) -> dict[str, Any]:
+    """Apply unique-anchor consensus fixes back-to-front; never partial."""
+    updated = transcript
+    applied = []
+    for fix in fixes:
+        pos = _find_unique(updated, fix["wrong"])
+        if pos < 0:
+            continue
+        replacement = fix["right"].strip()
+        updated = updated[:pos] + replacement + updated[pos + len(fix["wrong"]):]
+        applied.append(fix)
+    return {"transcript": updated, "applied": applied}
+
+
+def proofread_free(
+    transcript: str,
+    *,
+    title: str = "",
+    models: list[str] | None = None,
+    endpoint: str = DEFAULT_ENDPOINT,
+    api_key: str | None = None,
+) -> dict[str, Any]:
+    """Full free-tier proofread: per-model JSON lists → consensus → apply.
+
+    Never raises for model failures; every failure lands in ``errors`` and
+    the original transcript is kept for the auto fixes that did apply.
+    """
+    chosen = list(models or [])
+    if not chosen:
+        env = os.environ.get(FREE_MODELS_ENV, "").strip()
+        chosen = [m.strip() for m in env.split(",") if m.strip()] or list(FREE_CONSENSUS_MODELS)
+    if len(chosen) < 2:
+        return {
+            "transcript": transcript, "auto_fixes": [], "review": [],
+            "errors": ["free consensus needs at least 2 models; set "
+                       f"{FREE_MODELS_ENV} with two comma-separated ids"],
+            "models": chosen,
+        }
+    lists = [
+        fetch_suggestion_list(model, transcript, title=title, endpoint=endpoint, api_key=api_key)
+        for model in chosen
+    ]
+    plan = classify_consensus(lists, transcript)
+    result = apply_consensus_fixes(transcript, plan["auto"])
+    return {
+        "transcript": result["transcript"],
+        "auto_fixes": result["applied"],
+        "review": plan["review"],
+        "errors": [f"{entry['model']}: {entry['error']}" for entry in lists if entry.get("error")],
+        "models": chosen,
     }

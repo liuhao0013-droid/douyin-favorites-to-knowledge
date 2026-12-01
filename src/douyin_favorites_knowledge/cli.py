@@ -23,11 +23,21 @@ from .provider_discovery import discover as discover_providers
 from .siliconflow import check_environment as check_siliconflow_environment
 from .siliconflow import transcribe as transcribe_with_siliconflow
 from .security import safe_error_message
-from .summary_provider import DEFAULT_ENDPOINT, DEFAULT_MAX_CHARS, DEFAULT_MODEL, check_environment, generate_summary
+from .summary_provider import (
+    DEFAULT_ENDPOINT,
+    DEFAULT_MAX_CHARS,
+    DEFAULT_MODEL,
+    check_environment,
+    generate_summary,
+    proofread_free,
+)
 from .siliconflow_vision import read_screen
 from .vision_policy import vision_enabled
 from .workflow import (
+    _content_hash,
     _frontmatter_string,
+    _replace_frontmatter_string,
+    _rewrite_content_hash,
     analyze_pending,
     apply_summary,
     atomic_write_json,
@@ -37,11 +47,13 @@ from .workflow import (
     find_note_by_aweme_id,
     LEGACY_SOURCES,
     load_ledger,
+    normalize_item,
     note_transcript,
     promote,
     read_input,
     read_review,
     resolve_note_path,
+    scan_note_index,
 )
 
 DEFAULT_MAX_DAILY_AUDIO_SECONDS = 3600
@@ -182,6 +194,20 @@ def parser() -> argparse.ArgumentParser:
         "--force", action="store_true", help="连已有摘要的笔记也重新生成"
     )
     analyze_auto.add_argument("--dry-run", action="store_true", help="只生成预览，不写笔记")
+
+    # ---- 免费双模型共识校对：刷存量转录错别字 ----
+    proofread_cmd = commands.add_parser(
+        "proofread",
+        help="对已入库笔记的转录跑免费双模型共识校对（R1-0528 + Xing4.0-29B）",
+    )
+    proofread_cmd.add_argument("--config", type=Path, help="可选配置路径")
+    proofread_cmd.add_argument(
+        "--aweme-id", help="只处理指定条目；不填则处理知识库目录下全部带转录笔记"
+    )
+    proofread_cmd.add_argument(
+        "--force", action="store_true", help="连已跑过免费校对（+free_consensus）的也重新跑"
+    )
+    proofread_cmd.add_argument("--dry-run", action="store_true", help="只打印计划，不写笔记与账本")
 
     # ---- 小红书收藏专辑同步（独立配置/账本/登录态；专辑名绝不写死）----
     xhs_setup_cmd0 = commands.add_parser("xhs-setup", help="初始化小红书独立配置（目录+账本+转录）")
@@ -796,6 +822,49 @@ def _apply_configured_stages(raw_items: list[dict], config: Config) -> list[dict
             raw_items = _apply_enricher(raw_items, "", stage.context(config.mode), transcribe_with_local_whisper)
         else:
             raw_items = _apply_enricher(raw_items, stage.adapter, stage.context(config.mode))
+    raw_items = _apply_free_proofread(raw_items, config)
+    return raw_items
+
+
+PROOFREAD_SOURCE_SUFFIX = "+free_consensus"
+_REVIEW_HEADING = "### 校对建议"
+
+
+def _apply_free_proofread(raw_items: list[dict], config: Config) -> list[dict]:
+    """Run two-model consensus proofreading on freshly transcribed items.
+
+    Only items with a brand-new voice transcript are touched: promoted items
+    reuse their stored transcript verbatim (hash idempotency), so their text
+    is never re-proofread here. Use the ``proofread`` command for those.
+    Failures never abort the sync — the raw transcript is kept as-is.
+    """
+    stage = config.proofreading_stage()
+    if not stage.enabled or stage.provider != "free_consensus":
+        return raw_items
+    changed = 0
+    reviewed = 0
+    for item in raw_items:
+        transcript = str(item.get("transcript") or "").strip()
+        if not transcript or item.get("transcript_status") != "success":
+            continue
+        if str(item.get("transcript_source") or "").endswith(PROOFREAD_SOURCE_SUFFIX):
+            continue
+        try:
+            result = proofread_free(transcript, title=str(item.get("title") or ""))
+        except Exception as exc:  # noqa: BLE001
+            item.setdefault("proofread_errors", []).append(safe_error_message(exc))
+            continue
+        if result["errors"]:
+            item.setdefault("proofread_errors", []).extend(result["errors"])
+        if result["auto_fixes"]:
+            item["transcript"] = result["transcript"]
+            item["transcript_source"] = str(item.get("transcript_source") or "none") + PROOFREAD_SOURCE_SUFFIX
+            changed += 1
+        if result["review"]:
+            item["proofread_review"] = result["review"]
+            reviewed += 1
+    if changed or reviewed:
+        _print({"status": "proofread", "consensus_applied": changed, "review_flagged": reviewed})
     return raw_items
 
 
@@ -859,7 +928,10 @@ def _saved_voice_transcript_fields(note: str, description: str) -> dict[str, str
     section = "### 转录\n\n"
     if section not in note:
         return None
-    transcript = note.split(section, 1)[1].split("\n## ", 1)[0].strip()
+    transcript = note.split(section, 1)[1].split("\n## ", 1)[0]
+    if _REVIEW_HEADING in transcript:
+        transcript = transcript.split(_REVIEW_HEADING, 1)[0]
+    transcript = transcript.strip()
     if not transcript:
         return None
     source_match = re.search(r'^transcript_source: ("(?:\\.|[^"])*")$', note, re.M)
@@ -1255,6 +1327,164 @@ def _sync_collected(args: argparse.Namespace, config: Config, report_date: date 
     return 0
 
 
+def _transcript_section_span(text: str) -> tuple[int, int] | None:
+    """[start, end) of the voice transcript body inside "### 转录"."""
+    section = "### 转录\n\n"
+    start = text.find(section)
+    if start < 0:
+        return None
+    start += len(section)
+    stop = re.compile(r"^## |^### ", re.M).search(text, start)
+    end = stop.start() if stop else len(text)
+    return start, end
+
+
+def _replace_review_section(text: str, review: list[dict[str, Any]]) -> str:
+    """Replace (or insert before Source) the display-only 校对建议 section."""
+    marker = "### 校对建议"
+    start = text.find(marker)
+    if start >= 0:
+        stop = re.compile(r"^## ", re.M).search(text, start + len(marker))
+        end = stop.start() if stop else len(text)
+        text = text[:start] + text[end:]
+    if not review:
+        return text
+    lines = [
+        "### 校对建议",
+        "",
+        "以下改动来自免费模型清单校对，未达到双模型共识，仅供人工确认后手动修改：",
+        "",
+    ]
+    for entry in review:
+        flag = "" if entry.get("canonical") else " ⚠️ 词典外写法"
+        lines.append(
+            f"- 「{entry.get('wrong')}」→「{entry.get('right')}」"
+            f"（来源: {entry.get('model', '?')}{flag}；理由: {entry.get('reason') or '未提供'}）"
+        )
+    source_at = text.rindex("## Source")
+    return text[:source_at] + "\n".join(lines) + "\n" + text[source_at:]
+
+
+def _item_from_note(note_path: Path) -> tuple[str, dict[str, Any]] | None:
+    """Rebuild the hash-relevant item from a promoted note (voice notes only)."""
+    text = note_path.read_text(encoding="utf-8")
+    if 'transcript_status: "success"' not in text:
+        return None
+    aweme_id = _frontmatter_string(note_path, "aweme_id")
+    title = _frontmatter_string(note_path, "title")
+    if not aweme_id or not title:
+        return None
+    transcript = note_transcript(text)
+    if not transcript:
+        return None
+    description = ""
+    marker = "### 原始描述\n\n"
+    if marker in text:
+        rest = text.split(marker, 1)[1]
+        description = re.split(r"\n\n(?=### |## )", rest, maxsplit=1)[0].strip()
+    raw = {
+        "aweme_id": aweme_id,
+        "title": title,
+        "author": _frontmatter_string(note_path, "author") or "",
+        "description": description,
+        "transcript": transcript,
+        "transcript_source": _frontmatter_string(note_path, "transcript_source") or "provided",
+        "transcript_status": "success",
+        "observed_at": _frontmatter_string(note_path, "observed_at") or "",
+        "platform": _frontmatter_string(note_path, "platform") or "",
+        "source": _frontmatter_string(note_path, "source") or "",
+    }
+    # normalize_item computes content_sha256 from the rebuilt fields; its
+    # rendered note is discarded because stored notes carry display-only
+    # sections (摘要) the rebuild must not wipe.
+    item = normalize_item(raw)
+    return text, item
+
+
+def _proofread_stored(args: argparse.Namespace, config: Config) -> int:
+    """Free two-model consensus proofreading for already-promoted notes.
+
+    Consensus fixes rewrite the transcript section; single-model suggestions
+    land in a display-only 校对建议 section. The ledger hash is rewritten to
+    match the corrected transcript so the next sync reports no drift.
+    """
+    stage = config.proofreading_stage()
+    if not stage.enabled or stage.provider != "free_consensus":
+        _print({"status": "skipped", "reason": "proofreading disabled in config"})
+        return 0
+    index = scan_note_index(config)
+    seen_paths: dict[Path, str] = {}
+    for key, path in index.items():
+        seen_paths.setdefault(path, key)
+    stats: dict[str, Any] = {
+        "status": "done", "attempted": 0, "consensus_applied": 0,
+        "review_flagged": 0, "skipped_already": 0, "errors": 0, "changes": [],
+    }
+    for path in sorted(seen_paths):
+        aweme_id = _frontmatter_string(path, "aweme_id") or "?"
+        if getattr(args, "aweme_id", None) and args.aweme_id != aweme_id:
+            continue
+        stats["attempted"] += 1
+        try:
+            rebuilt = _item_from_note(path)
+            if rebuilt is None:
+                stats["skipped_already"] += 1
+                continue
+            original_text, item = rebuilt
+            source = str(item["transcript_source"])
+            if source.endswith(PROOFREAD_SOURCE_SUFFIX) and not args.force:
+                stats["skipped_already"] += 1
+                continue
+            result = proofread_free(item["transcript"], title=str(item["title"]))
+            stats["errors"] += len(result["errors"])
+            if result["errors"]:
+                stats.setdefault("error_details", []).append({"aweme_id": aweme_id, "errors": result["errors"]})
+            if args.dry_run:
+                stats["changes"].append({
+                    "aweme_id": aweme_id,
+                    "consensus": [f"「{f['wrong']}」→「{f['right']}」" for f in result["auto_fixes"]],
+                    "review_count": len(result["review"]),
+                })
+                continue
+            updated = original_text
+            changed_hash = False
+            if result["auto_fixes"]:
+                span = _transcript_section_span(updated)
+                if span is None:
+                    stats["errors"] += 1
+                    continue
+                start, end = span
+                updated = updated[:start] + result["transcript"].strip() + "\n\n" + updated[end:]
+                new_source = source if source.endswith(PROOFREAD_SOURCE_SUFFIX) else source + PROOFREAD_SOURCE_SUFFIX
+                updated = _replace_frontmatter_string(updated, "transcript_source", new_source)
+                item["transcript"] = result["transcript"].strip()
+                item["transcript_source"] = new_source
+                item["content_sha256"] = _content_hash(item)
+                _rewrite_content_hash(config, item)
+                changed_hash = True
+                stats["consensus_applied"] += 1
+            if result["review"]:
+                updated = _replace_review_section(updated, result["review"])
+                stats["review_flagged"] += 1
+            if updated != original_text:
+                atomic_write_text(path, updated)
+            stats["changes"].append({
+                "aweme_id": aweme_id,
+                "hash_rewritten": changed_hash,
+                "consensus": [f"「{f['wrong']}」→「{f['right']}」" for f in result["auto_fixes"]],
+                "review_count": len(result["review"]),
+            })
+        except (ValueError, RuntimeError, OSError) as exc:
+            stats["errors"] += 1
+            stats.setdefault("error_details", []).append(
+                {"aweme_id": aweme_id, "error": safe_error_message(exc)}
+            )
+    if args.dry_run:
+        stats["status"] = "dry_run"
+    _print(stats)
+    return 0
+
+
 def _analyze_pending(args: argparse.Namespace, config: Config) -> int:
     notes = analyze_pending(config, include_summarized=args.include_summarized)
     _print(
@@ -1415,6 +1645,8 @@ def main(argv: list[str] | None = None) -> int:
             return _analyze_apply(args, config)
         if args.command == "analyze-auto":
             return _analyze_auto(args, config)
+        if args.command == "proofread":
+            return _proofread_stored(args, config)
         if args.command == "sync":
             return _sync(args, config)
         if args.command == "daily":
