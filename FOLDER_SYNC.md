@@ -30,8 +30,10 @@
 
 抖音之外的第二数据源。**专辑名不写死**，流程与抖音一致：扫描 → 勾选 → 同步。配置、账本、登录态、笔记目录全部独立。
 
+**文件落点由你在 setup 时自己指定**：`xhs-setup` 会提示你输入笔记目录（非交互脚本请传 `--knowledge-dir`）。仓库不预置、不硬编码任何个人或默认知识库路径，`~/XHS Knowledge` 只是交互提示里的参考默认值，回车才采纳。
+
 ```bash
-douyin-favorites-knowledge xhs-setup --knowledge-dir "./XHS Knowledge"  # 独立配置/账本
+douyin-favorites-knowledge xhs-setup            # 交互提示你指定笔记目录（独立配置/账本）
 douyin-favorites-knowledge xhs-login                                     # 扫码登录（独立 profile）
 douyin-favorites-knowledge xhs-list-boards                               # 列出全部专辑（名字+条数+board_id）
 douyin-favorites-knowledge xhs-setup-boards --select <board_id>          # 勾选；不带则交互
@@ -52,6 +54,8 @@ douyin-favorites-knowledge xhs-sync                                      # 采�
 3. 选中的 folder_id 存进**本机配置** `sync_folders`，之后 `sync`/`daily`/`scan` 不带 `--folder-id` 时按这个列表同步。
 
 `folder_id` 和收藏夹名属于你的个人数据，只存本机 config.json，**请勿硬编码进仓库或提交**；`--folder-id` 可临时覆盖配置。
+
+笔记目录同样在首次 `setup` 时由你交互指定（非交互用 `setup --knowledge-dir <目录>`）；仓库不预置任何个人或默认知识库路径。
 
 ## 用法
 

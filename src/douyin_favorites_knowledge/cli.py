@@ -232,7 +232,7 @@ def parser() -> argparse.ArgumentParser:
 
     # ---- 小红书收藏专辑同步（独立配置/账本/登录态；专辑名绝不写死）----
     xhs_setup_cmd0 = commands.add_parser("xhs-setup", help="初始化小红书独立配置（目录+账本+转录）")
-    xhs_setup_cmd0.add_argument("--knowledge-dir", type=Path, help="小红书笔记目录；默认 ~/XHS Knowledge")
+    xhs_setup_cmd0.add_argument("--knowledge-dir", type=Path, help="小红书笔记目录；不传则交互提示你指定")
     xhs_setup_cmd0.add_argument("--transcription", choices=("siliconflow", "none"), default="siliconflow")
     xhs_setup_cmd0.add_argument("--force", action="store_true", help="覆盖已有小红书配置")
 
@@ -622,7 +622,13 @@ def _xhs_setup(args: argparse.Namespace) -> int:
         _print({"status": "ready", "config": str(config_path), "knowledge_dir": str(config.knowledge_dir)})
         return 0
     default_knowledge = Path.home() / "XHS Knowledge"
-    knowledge_dir = args.knowledge_dir or default_knowledge
+    knowledge_dir = args.knowledge_dir
+    if knowledge_dir is None:
+        try:
+            answer = input(f"小红书笔记目录 [{default_knowledge}]: ").strip()
+        except EOFError as exc:
+            raise ValueError("非交互安装请使用 xhs-setup --knowledge-dir 指定笔记目录") from exc
+        knowledge_dir = Path(answer).expanduser() if answer else default_knowledge
     transcription = getattr(args, "transcription", None) or "siliconflow"
     atomic_write_json(config_path, _config_payload(config_path, knowledge_dir, transcription))
     config = load_config(config_path)
