@@ -251,6 +251,25 @@ def parser() -> argparse.ArgumentParser:
 
     xhs_sync = commands.add_parser("xhs-sync", help="同步已勾选的小红书专辑到独立知识库目录")
     _add_sync_arguments(xhs_sync)
+    # 小红书路径的节奏参数（阶梯校准生产档，见 docs/xhs-collection-redesign.md）
+    xhs_sync.set_defaults(max_items=50)
+    xhs_sync.add_argument(
+        "--batch-size", type=int, default=10,
+        help="每批采集条数，批满后批间长停（默认 10）",
+    )
+    xhs_sync.add_argument(
+        "--batch-delay-min", type=float, default=120.0, help="批间随机延迟下界秒数")
+    xhs_sync.add_argument(
+        "--batch-delay-max", type=float, default=240.0, help="批间随机延迟上界秒数")
+    xhs_sync.add_argument(
+        "--note-delay-min", type=float, default=40.0,
+        help="条间随机延迟下界秒数（硬下限 30，等差节律是风控特征）")
+    xhs_sync.add_argument(
+        "--note-delay-max", type=float, default=70.0, help="条间随机延迟上界秒数")
+    xhs_sync.add_argument(
+        "--force-refresh", action="store_true",
+        help="忽略账本强制重抓全部笔记详情页（内容漂移全量复核用；仍受分批限速约束）",
+    )
     xhs_sync.add_argument(
         "--list-drift", action="store_true",
         help="列出已入库条目的漂移，不写入知识库",
@@ -646,8 +665,23 @@ def _xhs_sync(args: argparse.Namespace, config: Config) -> int:
     board_ids = list(config.sync_folders)
     if not board_ids:
         raise ValueError("尚未选择要同步的专辑，请先运行 xhs-setup-boards")
+    # 前置账本过滤（治本：已入库笔记不再访问详情页，省掉绝大部分请求）。
+    # key 规则复用 workflow 的兼容口径：xhs:<note_id> 主键 + 旧版裸 note_id 兜底；
+    # --force-refresh 时传空集，由人主动发起全量复核。
+    known_ids: set[str] = set()
+    if not getattr(args, "force_refresh", False):
+        for key in load_ledger(config):
+            if key.startswith("xhs:"):
+                known_ids.add(key[len("xhs:"):])
+            elif re.fullmatch(r"[0-9a-f]{24}", key):
+                known_ids.add(key)
     raw_items = xhs_collect_boards(
-        board_ids, headed=args.headed, channel=args.browser_channel
+        board_ids, headed=args.headed, channel=args.browser_channel,
+        known_ids=known_ids or None,
+        max_items=args.max_items,
+        batch_size=args.batch_size,
+        batch_delay_min=args.batch_delay_min, batch_delay_max=args.batch_delay_max,
+        note_delay_min=args.note_delay_min, note_delay_max=args.note_delay_max,
     )
     raw_items = _apply_stages_skipping_promoted(list(raw_items), config)
     report = _retryable_report(raw_items)

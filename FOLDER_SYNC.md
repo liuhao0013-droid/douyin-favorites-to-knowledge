@@ -11,7 +11,7 @@
 | `src/douyin_favorites_knowledge/cli.py` | 新增 `list-folders`、`setup-folders` 子命令；`sync`、`daily`、`scan` 新增 `--folder-id`；未传时按配置 `sync_folders`（引导勾选的夹）同步；B 方案回填改用 `resolve_note_path` |
 | `src/douyin_favorites_knowledge/config.py` | Config 新增 `sync_folders: tuple[str, ...]`（选中的 folder_id，仅存本机配置）；`load_config` 允许并校验该字段 |
 | `src/douyin_favorites_knowledge/summary_provider.py` | **新增**：OpenAI 兼容接口的摘要生成器（`analyze-auto` 用），走 `/v1/chat/completions`，默认硅基流动免费模型 |
-| `src/douyin_favorites_knowledge/xhs_collector.py` | **新增**：小红书收藏专辑采集器（独立 profile / 登录态）；`list_boards()` 扫描专辑、`board_notes()` 从 DOM 抓带 token 的笔记链接、`note_detail()` 抽正文与视频流。专辑名不写死 |
+| `src/douyin_favorites_knowledge/xhs_collector.py` | **新增**：小红书收藏专辑采集器（独立 profile / 登录态）；`list_boards()` 扫描专辑、`board_notes()` 优先读 SSR `boardFeedsMap`（回退 DOM/接口）、`note_detail()` 经 `discovery/item` 直达后从 `__INITIAL_STATE__` 抽正文与视频流；页面级风控检测 + 分批限速 + 前置账本过滤。专辑名不写死 |
 | `src/douyin_favorites_knowledge/workflow.py` | `AWEME_ID` 正则兼容小红书 24 位十六进制 note_id；新增 `platform`（douyin/xhs）字段，`source` 改为收藏夹/专辑的可读名称；账本 key 改为 `platform:aweme_id`；`source_url` 按 platform 生成（`xiaohongshu.com/explore/`） |
 | `src/douyin_favorites_knowledge/config.py` / `cli.py` | 新增 `default_xhs_config_path()`（独立配置）；新增 `xhs-setup`/`xhs-login`/`xhs-list-boards`/`xhs-setup-boards`/`xhs-sync` 命令，复用同一套入库/摘要流程；配置新增 `sync_folder_names`（folder_id→名称，用于 source 字段） |
 
@@ -40,7 +40,8 @@ douyin-favorites-knowledge xhs-setup-boards --select <board_id>          # 勾�
 douyin-favorites-knowledge xhs-sync                                      # 采集→转录→入库→摘要
 ```
 
-- 专辑列表来自 `v1/board/user`；专辑内笔记从 DOM 的 `/board/<id>/<note_id>?xsec_token=` 链接提取（token 用于详情）；详情页正文取 `#detail-desc`，视频流取 `__INITIAL_STATE__`。
+- 专辑列表来自 `v1/board/user` 兜底；专辑内笔记优先读页面 SSR `__INITIAL_STATE__.board.boardFeedsMap`（每条自带 noteId + xsecToken，滚动加载补全），回退 DOM 链接；详情页导航用 `discovery/item/<note_id>?xsec_token=`（webshare 来源）直达，正文三路 fallback 读 `__INITIAL_STATE__`（noteData → noteDetailMap → currentNoteId），再兜底 DOM 选择器。**零点击**：只做真实页面导航，不合成事件。
+- **节奏与风控纪律**（详见 `docs/xhs-collection-redesign.md`）：条间 40-70s 随机、每 10 条批间长停 120-240s（`--note-delay-min/max`、`--batch-size`、`--batch-delay-min/max` 可调，条间下限硬约束 30s）；单会话默认上限 50 条（`--max-items` 覆盖）；**已入库笔记前置跳过**（读账本，`--force-refresh` 显式全量复核）；页面级风控拦截（HTTP 200 也可能被拦）命中即终止本轮，不退避不重试。
 - 小红书 Web API 带动态签名（`x-s`/`x-t`），由页面自身 JS 生成。本采集器只在浏览器上下文读已登录会话与渲染结果，**不逆向、不硬编码签名算法**；登录态失效重跑 `xhs-login`。
 - 图文笔记跳过语音转录（只存正文），视频笔记走 SenseVoice 并生成摘要；转录 emoji 保持平台原样。
 - 环境变量：`XHS_FAVORITES_CONFIG`（覆盖独立配置路径）、`XHS_FAVORITES_PROFILE_DIR`（覆盖独立 profile 路径）；转录仍共用 `SILICONFLOW_API_KEY`。
