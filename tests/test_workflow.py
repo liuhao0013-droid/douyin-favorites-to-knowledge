@@ -469,6 +469,7 @@ class WorkflowTests(unittest.TestCase):
             headed=False,
             channel=None,
             source="collection",
+            known_ids=set(),
         )
         review = json.loads(self.review.read_text(encoding="utf-8"))
         self.assertEqual(review["source_label"], "authorized_browser:collection")

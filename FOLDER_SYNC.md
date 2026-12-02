@@ -6,7 +6,8 @@
 
 | 文件 | 改动 |
 |---|---|
-| `src/douyin_favorites_knowledge/browser_collector.py` | 新增 `collects/list/` 与 `collects/video/list/` 两个端点；`BrowserCollector`、`_collect`、`collect_browser_favorites` 串入 `folder_id` / `folder_ids`（支持多夹一次批量）；`fetch_page` 在指定 folder_id 时切到 **GET + `collects_id`**；`list_folders()` 返回**名称 + 视频数（`total_number`）+ folder_id** |
+| `src/douyin_favorites_knowledge/browser_collector.py` | 新增 `collects/list/` 与 `collects/video/list/` 两个端点；`BrowserCollector`、`_collect`、`collect_browser_favorites` 串入 `folder_id` / `folder_ids`（支持多夹一次批量）；`fetch_page` 在指定 folder_id 时切到 **GET + `collects_id`**；`list_folders()` 返回**名称 + 视频数（`total_number`）+ folder_id**；**风控加固**：launch args 压制自动化特征（`--disable-blink-features=AutomationControlled` + 去掉 `--enable-automation`）、页面级风控检测（滑块/验证页特征，HTTP 200 也可能被拦，命中即终止会话不重试）、分页间/条间随机延迟带硬下限、已入库条目跳过 play_url 刷新（账本前置过滤，`--force-refresh` 显式全量） |
+| `src/douyin_favorites_knowledge/cli.py` | `sync`/`daily` 新增节奏参数（`--page-delay-min/max` 默认 2-6s、`--item-delay-min/max` 默认 1-3s、`--force-refresh`）；已入库条目读账本跳过 detail 请求 |
 | `src/douyin_favorites_knowledge/workflow.py` | **命名改造**：新增 `note_filename()`（日期_作者_标题，不含 aweme_id）、`resolve_note_path()`（账本 `note_name` → frontmatter 扫描兜底）、`allocate_note_names()`（重名 -2）；`promote` 落盘写可读名并把 name 存进账本；`_note_path` 走寻址链。**删研判**：删 `ANALYSIS_FIELDS`、`_analysis()`、`normalize_item` 的 analysis、`render_note` 的 `## 要点`/`## 研判` 段、review schema 的 analysis 可选字段 |
 | `src/douyin_favorites_knowledge/cli.py` | 新增 `list-folders`、`setup-folders` 子命令；`sync`、`daily`、`scan` 新增 `--folder-id`；未传时按配置 `sync_folders`（引导勾选的夹）同步；B 方案回填改用 `resolve_note_path` |
 | `src/douyin_favorites_knowledge/config.py` | Config 新增 `sync_folders: tuple[str, ...]`（选中的 folder_id，仅存本机配置）；`load_config` 允许并校验该字段 |

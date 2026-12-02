@@ -7,6 +7,15 @@ from unittest.mock import patch
 from douyin_favorites_knowledge import browser_collector
 
 
+class _FakeLivePage:
+    """Stub for the collector._page calls in _collect (wait_for_timeout/url)."""
+
+    url = "https://www.douyin.com/user/self?showTab=favorite_collection"
+
+    async def wait_for_timeout(self, ms):
+        return None
+
+
 class FakeCollector:
     pages = [
         {
@@ -31,6 +40,8 @@ class FakeCollector:
     def __init__(self, *args, **kwargs):
         self.fetches = 0
         self.closed = False
+        self.refreshed = []
+        self._page = _FakeLivePage()
 
     async def open(self, *, headless):
         self.headless = headless
@@ -44,10 +55,17 @@ class FakeCollector:
     async def authenticated(self):
         return True
 
+    async def check_risk_page(self):
+        return self.risk_signals if hasattr(self, "risk_signals") else []
+
     async def fetch_page(self, *, cursor, count):
         result = self.pages[self.fetches]
         self.fetches += 1
         return result
+
+    async def refresh_play_urls(self, aweme_id):
+        self.refreshed.append(aweme_id)
+        return [f"https://v3-web.douyinvod.com/{aweme_id}.mp4"]
 
 
 class LoggedOutCollector(FakeCollector):
@@ -136,10 +154,12 @@ class BrowserCollectorTests(unittest.TestCase):
                 browser_collector._collect(
                     max_items=10,
                     interactive_login=False,
-            headed=False,
-            channel=None,
-            source="collection",
-        )
+                    headed=False,
+                    channel=None,
+                    source="collection",
+                    page_delay=(0.0, 0.01),
+                    item_delay=(0.0, 0.01),
+                )
             )
         self.assertEqual([item["aweme_id"] for item in items], [
             "7000000000000000001",
@@ -171,11 +191,156 @@ class BrowserCollectorTests(unittest.TestCase):
                     browser_collector._collect(
                         max_items=10,
                         interactive_login=False,
-                headed=False,
-                channel=None,
-                source="collection",
-            )
+                        headed=False,
+                        channel=None,
+                        source="collection",
+                    )
                 )
+
+    # ---- D-1：前置账本过滤（play_url 刷新跳过已入库条目）----
+
+    def test_refresh_skips_known_ids_and_counts_them(self):
+        items = [
+            {"aweme_id": "7000000000000000001", "media_kind": "video", "play_url": ""},
+            {"aweme_id": "7000000000000000002", "media_kind": "video", "play_url": ""},
+            {"aweme_id": "7000000000000000003", "media_kind": "image", "play_url": ""},
+        ]
+        fake = FakeCollector()
+        skipped = asyncio.run(
+            browser_collector._refresh_video_urls(
+                fake, items,
+                skip_ids={"7000000000000000001"},
+                item_delay=(0.0, 0.01),
+            )
+        )
+        self.assertEqual(skipped, 1)
+        self.assertEqual(fake.refreshed, ["7000000000000000002"])
+        self.assertEqual(items[0]["play_url"], "")      # 跳过的未刷新
+        self.assertNotEqual(items[1]["play_url"], "")   # 未入库的正常刷新
+        self.assertEqual(items[2]["play_url"], "")      # 图文本来就不刷新
+
+    def test_refresh_without_skip_refreshes_everything(self):
+        items = [{"aweme_id": "7000000000000000001", "media_kind": "video"}]
+        fake = FakeCollector()
+        skipped = asyncio.run(
+            browser_collector._refresh_video_urls(fake, items, item_delay=(0.0, 0.01))
+        )
+        self.assertEqual(skipped, 0)
+        self.assertEqual(fake.refreshed, ["7000000000000000001"])
+
+    def test_collect_applies_ledger_prefilter_unless_forced(self):
+        collector_holder = {}
+        real_init = FakeCollector.__init__
+
+        def tracking_init(self, *args, **kwargs):
+            real_init(self, *args, **kwargs)
+            collector_holder["c"] = self
+
+        with patch.object(browser_collector, "BrowserCollector", FakeCollector):
+            FakeCollector.__init__ = tracking_init
+            try:
+                known = {"7000000000000000001", "7000000000000000002"}
+                asyncio.run(
+                    browser_collector._collect(
+                        max_items=10, interactive_login=False, headed=False,
+                        channel=None, source="collection",
+                        known_ids=known,
+                        page_delay=(0.0, 0.01), item_delay=(0.0, 0.01),
+                    )
+                )
+                self.assertEqual(collector_holder["c"].refreshed, [])
+                asyncio.run(
+                    browser_collector._collect(
+                        max_items=10, interactive_login=False, headed=False,
+                        channel=None, source="collection",
+                        known_ids=known, force_refresh=True,
+                        page_delay=(0.0, 0.01), item_delay=(0.0, 0.01),
+                    )
+                )
+                self.assertEqual(len(collector_holder["c"].refreshed), 2)
+            finally:
+                FakeCollector.__init__ = real_init
+
+    # ---- E-1：页面级风控检测 ----
+
+    def test_risk_signals_detect_slider_text_and_captcha_url(self):
+        self.assertEqual(
+            browser_collector._risk_page_signals(
+                "https://www.douyin.com/captcha/verify", ""), ["url"])
+        self.assertEqual(
+            browser_collector._risk_page_signals(
+                "https://www.douyin.com/user/self", "请拖动下方滑块完成拼图"), ["text"])
+        self.assertEqual(
+            browser_collector._risk_page_signals(
+                "https://www.douyin.com/user/self", "访问过于频繁，请稍后再试"), ["text"])
+        self.assertEqual(
+            browser_collector._risk_page_signals(
+                "https://www.douyin.com/user/self", "正常收藏内容正文"), [])
+
+    def test_raise_if_risk_aborts_session_without_retry(self):
+        browser_collector.raise_if_risk([])  # 干净页面不抛
+        with self.assertRaisesRegex(ValueError, "risk-control page detected"):
+            browser_collector.raise_if_risk(["text", ".captcha_verify_container"])
+
+    def test_collect_aborts_when_risk_page_detected(self):
+        class RiskCollector(FakeCollector):
+            async def check_risk_page(self):
+                return ["text"]
+
+        with patch.object(browser_collector, "BrowserCollector", RiskCollector):
+            with self.assertRaisesRegex(ValueError, "risk-control page detected"):
+                asyncio.run(
+                    browser_collector._collect(
+                        max_items=10, interactive_login=False, headed=False,
+                        channel=None, source="collection",
+                        page_delay=(0.0, 0.01), item_delay=(0.0, 0.01),
+                    )
+                )
+
+    # ---- D-2/E-3：节奏参数校验 ----
+
+    def test_pacing_delay_floors_are_enforced(self):
+        with self.assertRaisesRegex(ValueError, "page-delay-min"):
+            browser_collector.collect_browser_favorites(
+                max_items=1, page_delay=(0.5, 1.0))
+        with self.assertRaisesRegex(ValueError, "item-delay-min"):
+            browser_collector.collect_browser_favorites(
+                max_items=1, item_delay=(0.1, 1.0))
+        with self.assertRaisesRegex(ValueError, "page-delay-min must not exceed"):
+            browser_collector.collect_browser_favorites(
+                max_items=1, page_delay=(5.0, 2.0))
+        with self.assertRaisesRegex(ValueError, "item-delay-min must not exceed"):
+            browser_collector.collect_browser_favorites(
+                max_items=1, item_delay=(3.0, 1.0))
+
+    def test_launch_args_suppress_automation_flags(self):
+        recorded = {}
+
+        class RecordingContext:
+            def __init__(self):
+                self.pages = []
+
+        async def fake_launch(**kwargs):
+            recorded.update(kwargs)
+            return RecordingContext()
+
+        class RecordingPlaywright:
+            chromium = type("C", (), {"launch_persistent_context": staticmethod(fake_launch)})()
+
+            async def stop(self):
+                return None
+
+        collector = browser_collector.BrowserCollector()
+        collector.profile_dir.mkdir(parents=True, exist_ok=True)
+
+        async def run():
+            collector._playwright = RecordingPlaywright()
+            collector._profile_lock_cm = None
+            await collector._open_context(channel="chrome", headless=True)
+
+        asyncio.run(run())
+        self.assertIn("--disable-blink-features=AutomationControlled", recorded["args"])
+        self.assertIn("--enable-automation", recorded["ignore_default_args"])
 
     def test_browser_errors_are_replaced_with_stable_message(self):
         async def fail(**kwargs):

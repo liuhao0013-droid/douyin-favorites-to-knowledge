@@ -117,6 +117,7 @@ def parser() -> argparse.ArgumentParser:
 
     sync = commands.add_parser("sync", help="扫描新增收藏并静默写入知识库")
     _add_sync_arguments(sync)
+    _add_douyin_pacing_arguments(sync)
     sync.add_argument("--yes", action="store_true", help="兼容旧版本；同步默认已静默写入")
     sync.add_argument(
         "--list-drift",
@@ -126,6 +127,7 @@ def parser() -> argparse.ArgumentParser:
 
     daily = commands.add_parser("daily", help="同步并生成当天 Markdown 日报")
     _add_sync_arguments(daily)
+    _add_douyin_pacing_arguments(daily)
     daily.add_argument("--date", type=date.fromisoformat, help="日报日期（YYYY-MM-DD，默认今天）")
 
     scan = commands.add_parser("scan", help="生成待审核清单，不修改知识库")
@@ -289,6 +291,29 @@ def _add_sync_arguments(command: argparse.ArgumentParser) -> None:
         "--no-summary", action="store_true",
         help="入库后跳过自动生成摘要（默认生成；需 SILICONFLOW_API_KEY）",
     )
+
+
+def _add_douyin_pacing_arguments(command: argparse.ArgumentParser) -> None:
+    """抖音浏览器路线的节奏参数（D-2/E-3，对照调研文档 3.5 节）。
+
+    等差节律是风控特征：条间/分页间随机延迟带硬下限，由采集器再校验一次。
+    """
+    command.add_argument(
+        "--force-refresh", action="store_true",
+        help="忽略账本强制刷新全部 play_url（内容漂移全量复核用；仍受分页限速约束）",
+    )
+    command.add_argument(
+        "--page-delay-min", type=float, default=2.0,
+        help="分页请求间随机延迟下界秒数（硬下限 1）")
+    command.add_argument(
+        "--page-delay-max", type=float, default=6.0,
+        help="分页请求间随机延迟上界秒数")
+    command.add_argument(
+        "--item-delay-min", type=float, default=1.0,
+        help="条间 play_url 刷新随机延迟下界秒数（硬下限 0.5）")
+    command.add_argument(
+        "--item-delay-max", type=float, default=3.0,
+        help="条间 play_url 刷新随机延迟上界秒数")
 
 
 def _print(payload: dict) -> None:
@@ -1296,6 +1321,14 @@ def _sync_collected(args: argparse.Namespace, config: Config, report_date: date 
         collect_kwargs["folder_ids"] = folder_ids
     if config.sync_folder_names:
         collect_kwargs["folder_names"] = config.sync_folder_names
+    if args.source != "xhs" and hasattr(args, "force_refresh"):
+        # 抖音浏览器路线：前置账本过滤（D-1）+ 节奏参数（D-2/E-3）。
+        # 已入库条目仍参与清单采集（保持 build_review 漂移检测完整），
+        # 但跳过逐条 play_url 刷新的 detail 请求，省请求即省画像暴露。
+        collect_kwargs["known_ids"] = _known_aweme_ids(config)
+        collect_kwargs["force_refresh"] = bool(args.force_refresh)
+        collect_kwargs["page_delay"] = (args.page_delay_min, args.page_delay_max)
+        collect_kwargs["item_delay"] = (args.item_delay_min, args.item_delay_max)
     raw_items = collect_browser_favorites(**collect_kwargs)
     # 采集器如今用 platform 标记平台；source 是可读收藏夹名，不再等于采集模式 token。
     mismatched = [
@@ -1835,6 +1868,8 @@ def main(argv: list[str] | None = None) -> int:
                 scan_folder_ids = _selected_folder_ids(args, config)
                 if scan_folder_ids:
                     collect_kwargs["folder_ids"] = scan_folder_ids
+                # 扫描预览同样跳过已入库条目的 play_url 刷新（省请求即省画像暴露）。
+                collect_kwargs["known_ids"] = _known_aweme_ids(config)
                 raw_items = collect_browser_favorites(**collect_kwargs)
                 default_source_label = f"authorized_browser:{args.source}"
             raw_items = _apply_stages_skipping_promoted(list(raw_items), config)
