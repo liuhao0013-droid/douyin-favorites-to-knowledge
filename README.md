@@ -46,6 +46,14 @@ clawhub install douyin-favorites-to-knowledge
 
 Agent 会在缺少程序时优先从 Gitee 安装完整程序。你只需要确认知识库目录，再在抖音官方页面正常登录。
 
+**换模型也不用自己动手，直接告诉 Agent 要换哪一块。**它按下面三条路径处理，用户不用改配置文件：
+
+- **摘要**：`sync` 内置摘要固定用默认免费模型，要换更强的得跑 `analyze-auto --model <模型名>`，让 Agent 按这条命令处理（详见 FOLDER_SYNC.md「入口三」）。
+- **校对**：设环境变量 `SILICONFLOW_FREE_PROOFREAD_MODELS`（两个逗号分隔模型 id），Agent 设置后重跑 `proofread` 即可。
+- **转录**：重新 `setup` 选 provider，或让 Agent 改配置里的 `transcription`。
+
+换收费模型前让 Agent 先核对[价格页](https://siliconflow.cn/pricing)。三条路径互不影响，只想换其中一块就只说那一块。
+
 ### 手动安装
 
 ```bash

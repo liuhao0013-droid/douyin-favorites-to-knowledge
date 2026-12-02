@@ -156,6 +156,7 @@ douyin-favorites-knowledge proofread --config <XHS_CONFIG>
 - 校对结果只改转录正文与 `transcript_source`（加 `+free_consensus` 后缀），并同步重写账本 hash；`### 校对建议` 区块是**纯展示**，不进 hash。
 - 重跑是幂等的：两模型输出有随机性，多跑几轮能抓到前一轮漏掉的错字。
 - 不想要这功能：配置里写 `"proofreading": {"enabled": false, "provider": "none"}`（`light` 模式默认强制关闭）。
+- 想换更强的校对模型：设环境变量 `SILICONFLOW_FREE_PROOFREAD_MODELS`，两个逗号分隔的 OpenAI 兼容模型 id（如硅基流动账号里可用的付费模型）。默认那两个长期免费；换用收费模型前先到[价格页](https://siliconflow.cn/pricing)确认单价，费用自理。共识规则不变，仍然是两个模型都报才自动改。
 
 ### 人工采纳建议后的账本对齐 `rehash`
 
